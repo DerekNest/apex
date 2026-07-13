@@ -31,6 +31,25 @@ natural-language macro questions per sector, phrased similarly to how
 Polymarket contracts themselves are phrased, which is what makes them a
 reasonable deterministic substitute for a query TF-IDF can actually match
 against.
+
+**Exit logic — new, not ported.** Unlike StatArbStrategy, arbiter's
+original orchestrator.py/presignal.py have no exit/close concept at all
+(confirmed by reading the source, not assumed) — it was a one-shot
+"detect dislocation, emit trade idea" advisory tool, never a full
+position-lifecycle system. `_maybe_close` below is a deliberate policy
+choice added here, not a port: close on whichever comes first of (1) the
+equity z-score reaching `ZSCORE_PRESIGNAL_CEIL` — this strategy's whole
+premise is firing *before* equity confirms, so once it does the
+leading-indicator edge is spent and StatArbStrategy would independently
+trade this pair once z reaches its own, higher entry threshold; (2) the
+matched Polymarket contract's `yes_price` falling back below
+`POLY_PROB_MIN` (or the contract aging out of the tracked window
+entirely) — the informational signal that justified entry evaporated;
+(3) a time-stop at `pair.half_life_days / 2`, the same value already used
+as the signal's own `horizon`. Mirrors StatArbStrategy's four-way close
+structure (breakdown/stop/time-stop/normal-exit) with cross-market-
+appropriate analogues, but is a real design decision someone could
+reasonably make differently — flagged as such, not presented as settled.
 """
 
 from __future__ import annotations
@@ -94,6 +113,13 @@ class _PairConfig:
     half_life_days: float
 
 
+@dataclass
+class _PairState:
+    open: bool = False
+    market_id: str | None = None  # which Polymarket contract justified the open position
+    opened_day: date | None = None
+
+
 def _load_pairs(csv_path: Path) -> list[_PairConfig]:
     pairs = []
     with open(csv_path, newline="") as f:
@@ -150,6 +176,7 @@ class CrossMarketStrategy(Strategy):
 
         self._bars = DailyBarAggregator()
         self._pair_last_evaluated_day: dict[str, date] = {}
+        self._pair_state: dict[str, _PairState] = {p.pair_name: _PairState() for p in self._pairs}
 
         # market_id -> (question, yes_price) — rebuilt into a TfidfIndex
         # lazily, only when queried, since it only needs to reflect
@@ -269,6 +296,11 @@ class CrossMarketStrategy(Strategy):
         z = self._current_zscore(pair)
         if z is None:
             return None
+
+        state = self._pair_state[pair.pair_name]
+        if state.open:
+            return self._maybe_close(pair, state, z, completed_day)
+
         # presignal.py: pair must not have already triggered on the equity
         # side — the point of this strategy is catching the dislocation
         # *before* the equity spread confirms it, using Polymarket as a
@@ -313,6 +345,9 @@ class CrossMarketStrategy(Strategy):
             "similarity": similarity,
             "half_life_days": pair.half_life_days,
         }
+        state.open = True
+        state.market_id = market_id
+        state.opened_day = completed_day
         return Signal(
             signal_id=deterministic_signal_id(self.strategy_id, discriminator),
             idempotency_key=discriminator,
@@ -331,4 +366,51 @@ class CrossMarketStrategy(Strategy):
             # _estimate_time_to_dislocation: leading signal, so the expected
             # window is half the pair's normal mean-reversion half-life
             regime_context=disagreement_flag,
+        )
+
+    def _maybe_close(self, pair: _PairConfig, state: _PairState, z: float, completed_day: date) -> Signal | None:
+        """See module docstring's "Exit logic" section for why each of
+        these three triggers exists — a deliberate policy choice, not a
+        port. Checked in order; the first one that fires wins, matching
+        StatArbStrategy's `_decide`'s ordered-rule-checking structure."""
+        reason: str | None = None
+        if abs(z) >= ZSCORE_PRESIGNAL_CEIL:
+            reason = "thesis_confirmed_by_equity"
+        elif state.market_id not in self._contracts or self._contracts[state.market_id][1] < POLY_PROB_MIN:
+            reason = "polymarket_thesis_invalidated"
+        elif state.opened_day is not None and (completed_day - state.opened_day).days >= max(1, pair.half_life_days / 2):
+            reason = "time_stop"
+
+        if reason is None:
+            return None
+
+        state.open = False
+        state.market_id = None
+        state.opened_day = None
+        return self._build_close_signal(pair, completed_day, reason)
+
+    def _build_close_signal(self, pair: _PairConfig, completed_day: date, reason: str) -> Signal:
+        generated_at = datetime.combine(completed_day, datetime.min.time(), tzinfo=timezone.utc)
+        instrument_y = Instrument(symbol=pair.ticker_y, asset_class="equity", venue="alpaca")
+        instrument_x = Instrument(symbol=pair.ticker_x, asset_class="equity", venue="alpaca")
+        legs = [
+            SignalLeg(instrument=instrument_y, direction=Direction.FLAT),
+            SignalLeg(instrument=instrument_x, direction=Direction.FLAT),
+        ]
+        discriminator = f"{pair.pair_name}:close:{completed_day.isoformat()}"
+        return Signal(
+            signal_id=deterministic_signal_id(self.strategy_id, discriminator),
+            idempotency_key=discriminator,
+            source_event_id=None,
+            strategy_id=self.strategy_id,
+            strategy_version=self.strategy_version,
+            generated_at=generated_at,
+            legs=legs,
+            # Not a calibrated probability, same caveat as the entry
+            # signal's confidence field — a close carries no directional
+            # thesis to score, so this is a neutral placeholder.
+            confidence=0.5,
+            statistical_basis=StatisticalBasis(type=StatisticalBasisType.MODEL_PROBABILITY, value=0.5, supporting_metrics={}),
+            horizon=timedelta(days=1),
+            regime_context=reason,
         )

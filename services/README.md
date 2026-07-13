@@ -354,6 +354,18 @@ Non-obvious things worth knowing if you extend this:
   allow otherwise) is a Phase 2 default, not a validated rule — nothing
   ever paired a regime gate with this model, since the classifier itself
   didn't exist anywhere before this phase.
+- **RESOLVED:** `CrossMarketStrategy` had no exit logic at all — only ever
+  emitted directional entries, never a close, unlike `StatArbStrategy`.
+  Confirmed this wasn't a porting gap: arbiter's original
+  orchestrator.py/presignal.py have no exit concept either (a one-shot
+  advisory tool, never a full position-lifecycle system). Closed with a
+  deliberate, new policy (not a port, flagged as such in the module
+  docstring): close on whichever fires first of the equity z-score
+  reaching `ZSCORE_PRESIGNAL_CEIL` (thesis confirmed), the matched
+  Polymarket contract's price falling back below `POLY_PROB_MIN` (thesis
+  invalidated), or a time-stop at `half_life_days / 2`. Someone could
+  reasonably design this differently — it's a policy choice, not a
+  discovered fact.
 - `risk_execution/execution.py`'s `PolymarketExecutionClient` deliberately
   raises `NotImplementedError` rather than placing real orders — Polymarket
   execution needs on-chain wallet infrastructure (key custody, USDC

@@ -4,6 +4,7 @@ from uuid import uuid4
 import numpy as np
 
 from common.contracts import AssetClass, MarketEvent, MarketEventType, Venue
+from common.signal_contracts import Direction
 from signal_service.strategies.cross_market import CrossMarketStrategy
 
 # GS/C is the financials pair in live_ranked_pairs.csv
@@ -132,6 +133,135 @@ def test_best_match_picks_the_on_topic_contract_over_noise():
     assert match is not None
     market_id, question, _yes_price, _similarity = match
     assert market_id == "0xfed"
+
+
+def _drive_to_first_entry(strategy: CrossMarketStrategy, market_id="0xabc", yes_price=0.72):
+    """Feeds a contract + the same synthetic quiet-history walk the
+    existing entry test uses (seed=3, 80 days — already proven to produce
+    an entry signal) and returns (entry_signal, last_day, last_price_y,
+    last_price_x, rng, common_walk) so a close-logic test can keep driving
+    the SAME random-walk process forward from exactly where entry
+    happened — continuing the live process (not freezing prices at a
+    constant, which collapses the rolling z-score's std toward zero and
+    spikes it artificially) is what keeps the walk genuinely "quiet"."""
+    now = datetime.now(timezone.utc)
+    strategy.on_market_event(_contract_event(market_id, "Will the Fed cut interest rates in 2026?", yes_price, now))
+
+    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    rng = np.random.default_rng(3)
+    common_walk = 0.0
+    price_y, price_x = 200.0, 55.0
+    for i in range(80):
+        day = start + timedelta(days=i)
+        common_walk += rng.normal(0, 0.001)
+        price_y = 200 * np.exp(common_walk + rng.normal(0, 0.0005))
+        price_x = 55 * np.exp(0.9 * common_walk + rng.normal(0, 0.0005))
+        s1 = strategy.on_market_event(_quote_event(PAIR_Y, day, price_y))
+        s2 = strategy.on_market_event(_quote_event(PAIR_X, day, price_x))
+        entry = s1 or s2
+        if entry is not None:
+            return entry, day, price_y, price_x, rng, common_walk
+    raise AssertionError("expected an entry signal within 80 days — shared test fixture assumption broken")
+
+
+def test_open_position_blocks_a_second_entry_signal():
+    strategy = CrossMarketStrategy()
+    entry, last_day, price_y, price_x, rng, common_walk = _drive_to_first_entry(strategy)
+    assert entry.legs[0].direction in (Direction.LONG, Direction.SHORT)
+
+    # one more quiet day right after entry — must not fire a second entry
+    # while the pair is already open (no directional double-dip)
+    next_day = last_day + timedelta(days=1)
+    s1 = strategy.on_market_event(_quote_event(PAIR_Y, next_day, price_y * 1.0002))
+    s2 = strategy.on_market_event(_quote_event(PAIR_X, next_day, price_x * 1.0001))
+    for s in (s1, s2):
+        if s is not None:
+            assert all(leg.direction == Direction.FLAT for leg in s.legs), "only a close signal is valid while open, never a second entry"
+
+
+def test_close_signal_when_zscore_confirms_thesis():
+    strategy = CrossMarketStrategy()
+    entry, last_day, price_y, price_x, rng, common_walk = _drive_to_first_entry(strategy)
+    pair_name = "GS/C"
+    assert strategy._pair_state[pair_name].open is True
+
+    # sustained one-directional shock to GS only — pushes |z| past
+    # ZSCORE_PRESIGNAL_CEIL reliably, unlike the mean-reverting noise the
+    # rolling window was fit on
+    day = last_day
+    close_signal = None
+    for i in range(1, 15):
+        day = last_day + timedelta(days=i)
+        price_y *= 1.03  # +3%/day, non-mean-reverting
+        s1 = strategy.on_market_event(_quote_event(PAIR_Y, day, price_y))
+        s2 = strategy.on_market_event(_quote_event(PAIR_X, day, price_x))
+        for s in (s1, s2):
+            if s is not None:
+                close_signal = s
+                break
+        if close_signal is not None:
+            break
+
+    assert close_signal is not None, "expected the shock to eventually trigger a close"
+    assert all(leg.direction == Direction.FLAT for leg in close_signal.legs)
+    assert close_signal.regime_context == "thesis_confirmed_by_equity"
+    assert strategy._pair_state[pair_name].open is False
+
+
+def test_close_signal_when_polymarket_thesis_invalidated():
+    strategy = CrossMarketStrategy()
+    market_id = "0xabc"
+    entry, last_day, price_y, price_x, rng, common_walk = _drive_to_first_entry(strategy, market_id=market_id, yes_price=0.72)
+    pair_name = "GS/C"
+    assert strategy._pair_state[pair_name].open is True
+
+    # the same contract's conviction collapses below POLY_PROB_MIN
+    next_day = last_day + timedelta(days=1)
+    strategy.on_market_event(_contract_event(market_id, "Will the Fed cut interest rates in 2026?", 0.30, next_day))
+
+    # quiet quote (no z-score shock) — only the price-invalidation trigger should fire
+    s1 = strategy.on_market_event(_quote_event(PAIR_Y, next_day, price_y * 1.0001))
+    s2 = strategy.on_market_event(_quote_event(PAIR_X, next_day, price_x * 1.0001))
+    close_signal = s1 or s2
+
+    assert close_signal is not None
+    assert all(leg.direction == Direction.FLAT for leg in close_signal.legs)
+    assert close_signal.regime_context == "polymarket_thesis_invalidated"
+    assert strategy._pair_state[pair_name].open is False
+
+
+def test_close_signal_on_time_stop():
+    strategy = CrossMarketStrategy()
+    entry, last_day, price_y, price_x, rng, common_walk = _drive_to_first_entry(strategy)
+    pair_name = "GS/C"
+    state = strategy._pair_state[pair_name]
+    assert state.open is True
+
+    # GS/C's half_life_days is 8.0 in live_ranked_pairs.csv -> time-stop at
+    # half_life_days/2 = 4 days. Continues the SAME random-walk process
+    # (not frozen/identical prices, which collapses the rolling z-score's
+    # std toward zero and spikes it artificially — caught by an earlier,
+    # failing version of this test) so neither of the other two triggers
+    # fires first.
+    close_signal = None
+    for i in range(1, 8):
+        day = last_day + timedelta(days=i)
+        common_walk += rng.normal(0, 0.001)
+        price_y = 200 * np.exp(common_walk + rng.normal(0, 0.0005))
+        price_x = 55 * np.exp(0.9 * common_walk + rng.normal(0, 0.0005))
+        s1 = strategy.on_market_event(_quote_event(PAIR_Y, day, price_y))
+        s2 = strategy.on_market_event(_quote_event(PAIR_X, day, price_x))
+        for s in (s1, s2):
+            if s is not None:
+                close_signal = s
+                break
+        if close_signal is not None:
+            break
+
+    assert close_signal is not None
+    assert all(leg.direction == Direction.FLAT for leg in close_signal.legs)
+    assert close_signal.regime_context == "time_stop"
+    assert state.open is False
 
 
 def test_non_equity_non_polymarket_event_returns_none():
