@@ -1,0 +1,76 @@
+# Matches Wissehr's docker-compose.yml conventions directly (image
+# choice, healthcheck shape, depends_on: condition: service_healthy) per
+# ARCHITECTURE.md's Phase 5 instruction to map onto that stack rather
+# than inventing new conventions. Two differences from Wissehr's file:
+#
+# - `redis` is added — Wissehr has no Redis service at all (confirmed
+#   during Phase 1 recon), but it's the event bus for every APEX service
+#   from Phase 1 onward. `--appendonly yes` enables AOF persistence,
+#   which ARCHITECTURE.md §5's Redis-down failure mode assumes when it
+#   says a clean process restart recovers the decay monitor's rolling
+#   state.
+# - No `minio` service — nothing in APEX stores files the way Wissehr
+#   stores PDFs/signatures.
+#
+# Only `dashboard-backend` is containerized. ingestion/signal_service/
+# validation/risk_execution are wired end-to-end (see services/README.md's
+# "Running the full pipeline") but run as plain `python -m` processes, not
+# containers here — same reasoning as the frontend not being
+# containerized, matching Wissehr's own convention (its web/ has no
+# Dockerfile/service either — run via `npm run dev` locally).
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: apex
+      POSTGRES_PASSWORD: apex_dev
+      POSTGRES_DB: apex
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U apex"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  dashboard-backend:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://apex:apex_dev@db:5432/apex
+      REDIS_URL: redis://redis:6379/0
+      # Real secret required in production — this is a placeholder,
+      # matching Wissehr's own config.py default + production-hardening
+      # note in its README.
+      SECRET_KEY: change_this_to_a_random_secret_in_production_min_32_chars
+    volumes:
+      - .:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn dashboard.main:app --host 0.0.0.0 --port 8000 --reload
+
+volumes:
+  pgdata:
+  redisdata:

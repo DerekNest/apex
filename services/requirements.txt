@@ -1,0 +1,48 @@
+# Pinned against Python 3.14 (this dev machine's interpreter). If the Phase 5
+# Docker image targets an older Python, re-resolve — these exact pins may
+# not have prebuilt wheels there.
+
+# shared / ingestion
+pydantic==2.13.4
+pydantic-settings==2.14.2
+redis==8.0.1
+aiohttp==3.14.1
+pandas==3.0.3
+
+# signal — StatArb spread math + TCN inference
+numpy==2.5.1
+scipy==1.18.0
+statsmodels==0.14.6
+# torch's default Linux wheel drags in ~4GB of unused CUDA/nvidia-* packages
+# on a machine with no GPU (confirmed by building the dashboard image
+# without special-casing this — 9.56GB, almost entirely that). Local dev
+# here (macOS) never had that problem — no CUDA wheels exist for macOS in
+# the first place — so the pin stays plain here; dashboard/Dockerfile
+# installs the CPU-only build from PyTorch's own wheel index in a separate
+# step *before* this file gets installed, which is where the fix actually
+# lives. See that file's comment for how the version matching works out.
+torch==2.12.1
+
+# validation — Postgres persistence (SQLAlchemy 2.0 DeclarativeBase style
+# matches Wissehr's models directly, per ARCHITECTURE.md's Phase 5 plan to
+# map onto that stack; async engine here since the rest of this codebase
+# is async-first, unlike Wissehr's sync FastAPI request handlers)
+sqlalchemy==2.0.51
+asyncpg==0.31.0
+greenlet==3.5.3
+
+# dashboard — FastAPI + sync Postgres, matching Wissehr's stack directly
+fastapi==0.139.0
+uvicorn[standard]==0.51.0
+psycopg2-binary==2.9.12
+python-jose[cryptography]==3.5.0
+python-multipart==0.0.32
+# NOT passlib: Wissehr pins passlib[bcrypt]==1.7.4, but passlib is
+# unmaintained (no releases since ~2020) and its bcrypt version-detection
+# shim breaks on bcrypt>=4.0 (`AttributeError: module 'bcrypt' has no
+# attribute '__about__'`, then a checksum failure right after) — confirmed
+# by actually running it against the bcrypt version that installs on
+# Python 3.14, not assumed. Native `bcrypt` has no such issue, so
+# dashboard/app/core/security.py calls it directly instead of through
+# passlib — same algorithm, different (unbroken) wrapper.
+bcrypt==5.0.0

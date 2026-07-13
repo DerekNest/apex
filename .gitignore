@@ -1,0 +1,24 @@
+# External reference clones (StatisticalArbitrageEngine, sports-arb-bot,
+# arbiter, projectChronos, Wissehr) — read-only source material used for
+# porting, each its own git repo already. Not part of this project.
+reference/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Env files with real secrets — .env.example files (var names only, no
+# real values) are fine and intentionally tracked.
+.env
+.env.*
+!.env.example
+
+# Node / frontend
+node_modules/
+dist/
+.vite/
+
+# OS
+.DS_Store

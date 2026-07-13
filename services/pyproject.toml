@@ -1,0 +1,3 @@
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["common/tests", "ingestion/tests", "signal_service/tests", "validation/tests", "risk_execution/tests", "dashboard/tests"]
