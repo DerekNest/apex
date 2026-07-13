@@ -15,7 +15,7 @@ export default function SignalFeed() {
           <div key={s.signal_id} className="flex items-center justify-between border-b border-border/40 py-1 text-[11px]">
             <div className="flex flex-col">
               <span className="font-medium text-gray-200">{s.strategy_id}</span>
-              <span className="text-gray-500">{s.legs.map((l) => l.symbol).join(" / ")}</span>
+              <span className="text-gray-500">{s.legs.map((l) => l.instrument.symbol).join(" / ")}</span>
             </div>
             <div className="flex flex-col items-end">
               <span className="tabular-nums text-gray-300">conf {(s.confidence * 100).toFixed(0)}%</span>

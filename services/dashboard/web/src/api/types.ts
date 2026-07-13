@@ -1,12 +1,28 @@
 // Mirrors dashboard/app/api/routes/*.py's JSON response shapes.
 
-export interface PositionLeg {
+export interface Instrument {
   symbol: string;
-  asset_class?: string;
-  venue?: string;
-  quantity?: string | number;
-  entry_price?: string | number;
-  current_price?: string | number;
+  asset_class: string;
+  venue: string;
+}
+
+export interface PositionLeg {
+  instrument: Instrument;
+  quantity: string | number;
+  entry_price: string | number;
+  current_price: string | number | null;
+}
+
+// Distinct from PositionLeg — common.signal_contracts.SignalLeg carries
+// direction/weight, not quantity/entry_price. Both were incorrectly
+// conflated into one PositionLeg type before, which is how `leg.symbol`
+// (correct for neither shape — both nest it under `instrument`) went
+// unnoticed until a real position/signal with real legs was actually
+// rendered.
+export interface SignalLeg {
+  instrument: Instrument;
+  direction: "long" | "short" | "flat";
+  weight: number | null;
 }
 
 export interface Position {
@@ -66,7 +82,7 @@ export interface SignalFeedItem {
   strategy_id: string;
   strategy_version: string;
   generated_at: string;
-  legs: PositionLeg[];
+  legs: SignalLeg[];
   confidence: number;
   statistical_basis: {
     type: string;

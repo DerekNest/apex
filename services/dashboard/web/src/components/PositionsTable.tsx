@@ -62,7 +62,7 @@ export default function PositionsTable() {
           {positions?.map((p) => (
             <tr key={p.position_id} className="border-b border-border/50 text-gray-200">
               <td className="py-1.5 font-medium">{p.strategy_id}</td>
-              <td className="py-1.5 text-gray-400">{p.legs.map((l) => l.symbol).join(" / ") || "—"}</td>
+              <td className="py-1.5 text-gray-400">{p.legs.map((l) => l.instrument.symbol).join(" / ") || "—"}</td>
               <td className="py-1.5">
                 <span
                   className={`rounded px-1.5 py-0.5 text-[10px] uppercase ${
