@@ -1,3 +1,5 @@
+import pytest
+
 from datetime import datetime, timedelta, timezone
 
 from common.signal_contracts import (
@@ -58,44 +60,85 @@ def _stats():
 
 def test_shadow_status_blocks_sizing():
     gate = RiskGate(equity=100_000.0)
-    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.SHADOW, equity_stats=_stats(), price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.SHADOW, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert not decision.approved
     assert "shadow" in decision.reason
 
 
 def test_benched_status_blocks_sizing():
     gate = RiskGate(equity=100_000.0)
-    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.BENCHED, equity_stats=_stats(), price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.BENCHED, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert not decision.approved
 
 
 def test_candidate_and_validating_also_block_sizing():
     gate = RiskGate(equity=100_000.0)
     for status in (StrategyStatus.CANDIDATE, StrategyStatus.VALIDATING):
-        decision = gate.evaluate_signal(_equity_signal(), status, equity_stats=_stats(), price_y=100.0)
+        decision = gate.evaluate_signal(_equity_signal(), status, equity_stats=_stats(), price_y=100.0, price_x=50.0)
         assert not decision.approved
 
 
 def test_unregistered_strategy_blocks_sizing():
     gate = RiskGate(equity=100_000.0)
-    decision = gate.evaluate_signal(_equity_signal(), None, equity_stats=_stats(), price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(), None, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert not decision.approved
     assert "not registered" in decision.reason
 
 
 def test_live_equity_signal_sizes_successfully():
     gate = RiskGate(equity=100_000.0)
-    decision = gate.evaluate_signal(_equity_signal(hedge_ratio=0.8), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(hedge_ratio=0.8), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert decision.approved
-    assert decision.sizing.shares_x == decision.sizing.shares_y * 0.8
+    assert decision.sizing.shares_x * 50.0 == pytest.approx(0.8 * decision.sizing.shares_y * 100.0)  # dollar hedge
     assert "strategy_status_live" in decision.risk_checks_passed
 
 
-def test_live_equity_signal_without_stats_rejected():
+def test_live_equity_signal_without_stats_gets_bootstrap_size():
+    """A pair with no trade history must still be able to place its first
+    trade — otherwise it can never build the history Kelly needs."""
     gate = RiskGate(equity=100_000.0)
-    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, price_y=100.0, price_x=50.0)
+    assert decision.approved
+    assert decision.sizing.notional_y == pytest.approx(1_000.0)  # 1% of equity, not Kelly
+    assert decision.sizing.kelly_fraction == 0.0
+
+
+def test_pair_that_has_never_lost_keeps_bootstrap_size():
+    gate = RiskGate(equity=100_000.0)
+    stats = EquityTrailingStats(win_rate=1.0, avg_win=40.0, avg_loss=0.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=stats, price_y=100.0, price_x=50.0)
+    assert decision.approved
+    assert decision.sizing.kelly_fraction == 0.0
+
+
+def test_pair_with_history_and_no_wins_is_rejected():
+    gate = RiskGate(equity=100_000.0)
+    stats = EquityTrailingStats(win_rate=0.0, avg_win=0.0, avg_loss=-30.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=stats, price_y=100.0, price_x=50.0)
     assert not decision.approved
-    assert "stats" in decision.reason
+    assert "no positive edge" in decision.reason
+
+
+def test_live_equity_signal_without_hedge_leg_price_rejected():
+    gate = RiskGate(equity=100_000.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0)
+    assert not decision.approved
+    assert "hedge" in decision.reason
+
+
+def test_buy_no_signal_is_sized_on_the_no_contract():
+    """SHORT = buy NO. Model says YES is 30% likely, market prices it at
+    50%: the NO contract costs 0.50 and wins 70% of the time — the mirror
+    image of a YES bet at p_model=0.70, p_market=0.50, and it must size
+    the same. It used to be rejected as negative Kelly."""
+    gate = RiskGate(equity=10_000.0)
+    no_signal = _binary_signal(p_model=0.30, p_market=0.50)
+    no_signal.legs[0].direction = Direction.SHORT
+    no_decision = gate.evaluate_signal(no_signal, StrategyStatus.LIVE)
+    yes_decision = gate.evaluate_signal(_binary_signal(p_model=0.70, p_market=0.50), StrategyStatus.LIVE)
+    assert no_decision.approved
+    assert no_decision.sizing.position_size_usd == yes_decision.sizing.position_size_usd
+    assert no_decision.sizing.kelly_fraction == pytest.approx(yes_decision.sizing.kelly_fraction)
 
 
 def test_live_equity_signal_without_price_rejected():
@@ -114,7 +157,7 @@ def test_live_binary_signal_sizes_using_signal_own_probabilities():
 
 def test_blacklisted_pair_blocked_even_when_live():
     gate = RiskGate(equity=100_000.0)
-    decision = gate.evaluate_signal(_equity_signal(ticker_y="O", ticker_x="AVB"), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(ticker_y="O", ticker_x="AVB"), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert not decision.approved
     assert "blacklisted" in decision.reason
 
@@ -123,7 +166,7 @@ def test_drawdown_halt_blocks_new_positions():
     gate = RiskGate(equity=100_000.0, dd_soft_limit=0.06, dd_hard_limit=0.12)
     gate.dd_monitor.update(100_000.0)
     gate.equity = 85_000.0  # 15% drawdown, past hard limit
-    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert not decision.approved
     assert "drawdown" in decision.reason
 
@@ -134,7 +177,7 @@ def test_correlated_group_cap_blocks_third_pair_on_same_ticker():
     gate.record_position_opened(["GS", "WFC"], notional=10_000.0)
 
     decision = gate.evaluate_signal(
-        _equity_signal(ticker_y="GS", ticker_x="BAC"), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0
+        _equity_signal(ticker_y="GS", ticker_x="BAC"), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0
     )
     assert not decision.approved
     assert "correlated" in decision.reason.lower() or "GS" in decision.reason
@@ -143,7 +186,7 @@ def test_correlated_group_cap_blocks_third_pair_on_same_ticker():
 def test_portfolio_max_exposure_blocks_when_near_cap():
     gate = RiskGate(equity=100_000.0, portfolio_max_exposure_pct=0.80)
     gate.record_position_opened(["AAA", "BBB"], notional=79_000.0)
-    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert not decision.approved
     assert "exposure" in decision.reason
 
@@ -151,8 +194,8 @@ def test_portfolio_max_exposure_blocks_when_near_cap():
 def test_record_position_closed_frees_exposure_and_correlated_capacity():
     gate = RiskGate(equity=100_000.0, portfolio_max_exposure_pct=0.80)
     gate.record_position_opened(["AAA", "BBB"], notional=79_000.0)
-    assert not gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0).approved
+    assert not gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0).approved
 
     gate.record_position_closed(["AAA", "BBB"], notional=79_000.0)
-    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert decision.approved

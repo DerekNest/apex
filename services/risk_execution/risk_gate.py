@@ -42,13 +42,15 @@ import logging
 from dataclasses import dataclass, field
 
 from common.kelly_sizing import (
+    BOOTSTRAP_NOTIONAL_PCT,
     BinarySizingDecision,
     DrawdownMonitor,
     EquitySizingDecision,
     binary_kelly_size,
+    size_equity_bootstrap,
     size_equity_position,
 )
-from common.signal_contracts import Signal
+from common.signal_contracts import Direction, Signal
 from common.validation_contracts import StrategyStatus
 from risk_execution.correlated_groups import CorrelatedGroupTracker, is_blacklisted
 
@@ -83,7 +85,9 @@ class RiskGate:
         dd_hard_limit: float = 0.12,
         portfolio_max_exposure_pct: float = PORTFOLIO_MAX_EXPOSURE_PCT,
         correlated_tracker: CorrelatedGroupTracker | None = None,
+        bootstrap_notional_pct: float = BOOTSTRAP_NOTIONAL_PCT,
     ):
+        self.bootstrap_notional_pct = bootstrap_notional_pct
         self.equity = equity
         self.risk_per_trade = risk_per_trade
         self.kelly_fraction = kelly_fraction
@@ -99,6 +103,7 @@ class RiskGate:
         *,
         equity_stats: EquityTrailingStats | None = None,
         price_y: float | None = None,
+        price_x: float | None = None,
     ) -> RiskDecision:
         if strategy_status is None:
             return RiskDecision(approved=False, reason=f"strategy {signal.strategy_id!r} is not registered with Validation")
@@ -125,7 +130,7 @@ class RiskGate:
 
         asset_class = signal.legs[0].instrument.asset_class
         if asset_class == "equity":
-            sizing = self._size_equity(signal, dd_scale, equity_stats, price_y)
+            sizing = self._size_equity(signal, dd_scale, equity_stats, price_y, price_x)
         else:
             sizing = self._size_binary(signal)
 
@@ -162,13 +167,30 @@ class RiskGate:
         dd_scale: float,
         equity_stats: EquityTrailingStats | None,
         price_y: float | None,
+        price_x: float | None,
     ) -> EquitySizingDecision:
-        if equity_stats is None:
-            return EquitySizingDecision(approved=False, rejection_reason="no trailing win/loss stats supplied for equity sizing")
         if price_y is None or price_y <= 0:
             return EquitySizingDecision(approved=False, rejection_reason="no current price supplied for equity sizing")
+        if price_x is None or price_x <= 0:
+            return EquitySizingDecision(approved=False, rejection_reason="no current price supplied for the hedge (X) leg")
 
         hedge_ratio = next((leg.weight for leg in signal.legs if leg.weight is not None), 1.0)
+
+        # No Kelly inputs yet: either the pair has too few closed trades
+        # (equity_stats is None), or it has never lost (avg_loss == 0, so
+        # the Kelly payoff ratio is undefined). Both get the fixed
+        # bootstrap size — see size_equity_bootstrap. A pair with enough
+        # history and no wins still goes through Kelly and is rejected.
+        if equity_stats is None or (equity_stats.avg_loss == 0 and equity_stats.avg_win > 0):
+            return size_equity_bootstrap(
+                equity=self.equity,
+                hedge_ratio=hedge_ratio,
+                price_y=price_y,
+                price_x=price_x,
+                dd_scale=dd_scale,
+                bootstrap_notional_pct=self.bootstrap_notional_pct,
+            )
+
         return size_equity_position(
             equity=self.equity,
             win_rate=equity_stats.win_rate,
@@ -176,6 +198,7 @@ class RiskGate:
             avg_loss=equity_stats.avg_loss,
             hedge_ratio=hedge_ratio,
             price_y=price_y,
+            price_x=price_x,
             risk_per_trade=self.risk_per_trade,
             dd_scale=dd_scale,
             kelly_fraction=self.kelly_fraction,
@@ -188,6 +211,14 @@ class RiskGate:
         )
         if p_market is None:
             return BinarySizingDecision(approved=False, rejection_reason="signal carries no p_market in supporting_metrics")
+
+        # Both numbers are quoted for the YES outcome. A SHORT leg means
+        # "buy NO", so the bet being sized is the NO contract: its model
+        # probability and its price are the complements. Without this a
+        # buy-NO signal (p_model < p_market by construction) always came
+        # out as negative Kelly and was rejected.
+        if signal.legs[0].direction == Direction.SHORT:
+            p_model, p_market = 1.0 - p_model, 1.0 - p_market
 
         return binary_kelly_size(p_model=p_model, p_market=p_market, bankroll=self.equity, kelly_fraction=self.kelly_fraction)
 

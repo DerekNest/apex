@@ -114,9 +114,13 @@ def size_equity_position(
     risk_per_trade: float,
     dd_scale: float,
     kelly_fraction: float = 0.5,
+    price_x: float | None = None,
 ) -> EquitySizingDecision:
     """Reproduces backtester.py's `_compute_position_size` combined
-    formula exactly — see module docstring for the exact expression."""
+    formula exactly for the Y-leg notional — see module docstring for the
+    exact expression. The X leg is sized by `_hedged_share_counts`."""
+    if price_x is None or price_x <= 0:
+        return EquitySizingDecision(approved=False, rejection_reason="no current price supplied for the hedge (X) leg")
     f = spread_kelly_size(win_rate, avg_win, avg_loss, kelly_fraction)
     if f <= 0:
         return EquitySizingDecision(approved=False, kelly_fraction=f, rejection_reason="kelly fraction <= 0 — no positive edge")
@@ -131,10 +135,55 @@ def size_equity_position(
             rejection_reason=f"sized notional ${notional_y:.2f} below minimum ${MIN_NOTIONAL_USD:.2f} — dust order",
         )
 
-    shares_y = notional_y / price_y
-    shares_x = shares_y * hedge_ratio
-
+    shares_y, shares_x = _hedged_share_counts(notional_y, hedge_ratio, price_y, price_x)
     return EquitySizingDecision(approved=True, notional_y=notional_y, shares_y=shares_y, shares_x=shares_x, kelly_fraction=f)
+
+
+def _hedged_share_counts(notional_y: float, hedge_ratio: float, price_y: float, price_x: float) -> tuple[float, float]:
+    """Share counts for both legs of a spread. `hedge_ratio` is the slope
+    of log(Y) on log(X) (common/spread_model.py), so it scales DOLLARS, not
+    shares: the spread log(Y) - h*log(X) is held by $1 of Y against $h of
+    X. An earlier version used `shares_x = shares_y * hedge_ratio`, which
+    is only right when both prices are equal — on the first real GS/C
+    trade (GS ~$1054, C ~$139) it put ~$39.8k of GS against ~$4.7k of C,
+    i.e. an almost unhedged long."""
+    shares_y = notional_y / price_y
+    shares_x = abs(hedge_ratio) * notional_y / price_x
+    return shares_y, shares_x
+
+
+BOOTSTRAP_NOTIONAL_PCT = 0.01
+
+
+def size_equity_bootstrap(
+    equity: float,
+    hedge_ratio: float,
+    price_y: float,
+    price_x: float | None,
+    dd_scale: float,
+    bootstrap_notional_pct: float = BOOTSTRAP_NOTIONAL_PCT,
+) -> EquitySizingDecision:
+    """Fixed small size for a pair that has no usable Kelly inputs yet.
+
+    Kelly needs a pair's own realized win/loss history, and a pair only
+    gets history by trading — sizing strictly from that history means no
+    pair can ever place its first trade. Until the history exists, a
+    LIVE strategy's pair trades at `bootstrap_notional_pct` of equity
+    (default 1%, a policy default, not a validated number), still scaled
+    by the drawdown breaker and still subject to the dust floor and every
+    other RiskGate check. `kelly_fraction` is reported as 0.0 so a
+    bootstrap-sized position is distinguishable from a Kelly-sized one."""
+    if price_x is None or price_x <= 0:
+        return EquitySizingDecision(approved=False, rejection_reason="no current price supplied for the hedge (X) leg")
+
+    notional_y = equity * bootstrap_notional_pct * dd_scale
+    if notional_y < MIN_NOTIONAL_USD:
+        return EquitySizingDecision(
+            approved=False,
+            rejection_reason=f"bootstrap notional ${notional_y:.2f} below minimum ${MIN_NOTIONAL_USD:.2f} — dust order",
+        )
+    shares_y, shares_x = _hedged_share_counts(notional_y, hedge_ratio, price_y, price_x)
+    return EquitySizingDecision(approved=True, notional_y=notional_y, shares_y=shares_y, shares_x=shares_x, kelly_fraction=0.0)
 
 
 # ---------------------------------------------------------------------------

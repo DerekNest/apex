@@ -1,6 +1,6 @@
 """Shared walk-forward harness — the strategy-agnostic pieces ported
 (close to verbatim) from StatisticalArbitrageEngine/walk_forward.py:
-`generate_wf_splits` (anchored expanding-window train/test date splitting)
+`generate_wf_splits` (rolling fixed-length train/test date splitting)
 and `_stitch_equity_curves` (chain-link per-fold equity curves into one
 continuous OOS curve).
 
@@ -54,7 +54,9 @@ def generate_wf_splits(
     train_years: int = 2,
     test_years: int = 1,
 ) -> list[tuple[pd.DatetimeIndex, pd.DatetimeIndex]]:
-    """Anchored expanding window: train window slides forward by
+    """Rolling window (the original calls it "anchored expanding", but
+    the train start moves too, so the train length is fixed): the train
+    window slides forward by
     test_years each fold. Returns list of (train_dates, test_dates)
     tuples. Ported verbatim from walk_forward.py."""
     splits = []

@@ -220,7 +220,7 @@ async def test_handle_signal_live_binary_signal_persists_position_when_execution
     assert risk_gate.current_exposure > 0
 
 
-async def test_handle_signal_live_equity_signal_rejected_for_missing_stats(session_factory):
+async def test_handle_signal_live_equity_signal_rejected_without_hedge_leg_price(session_factory):
     registry = StrategyRegistry(session_factory)
     await registry.register("statarb")
     await registry.record_validation_result("statarb", NOW - timedelta(days=1), NOW, "sharpe", 1.2, 0.5)
@@ -234,7 +234,42 @@ async def test_handle_signal_live_equity_signal_rejected_for_missing_stats(sessi
 
     async with session_factory() as session:
         result = await session.execute(select(PositionRow).where(PositionRow.strategy_id == "statarb"))
-        assert result.first() is None  # no trailing stats -> RiskGate rejects before execution
+        assert result.first() is None  # no price for C -> can't size the hedge leg -> rejected before execution
+
+
+async def test_handle_signal_first_trade_on_a_pair_opens_and_is_reported_to_the_strategy(session_factory):
+    """No trailing stats yet (the pair has never traded): the signal is
+    bootstrap-sized rather than rejected, and the open position is
+    recorded where the strategy can see it."""
+    import fakeredis
+
+    from common import position_state
+
+    registry = StrategyRegistry(session_factory)
+    await registry.register("statarb")
+    await registry.record_validation_result("statarb", NOW - timedelta(days=1), NOW, "sharpe", 1.2, 0.5)
+
+    risk_gate = RiskGate(equity=100_000.0)
+    redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    signal = _equity_signal()
+
+    await _handle_signal(
+        session_factory, registry, risk_gate, _AlwaysExecutes(), {"GS": 450.0, "C": 60.0}, [], "0-1", signal.model_dump(mode="json"),
+        position_state_redis=redis_client,
+    )
+
+    async with session_factory() as session:
+        result = await session.execute(select(PositionRow).where(PositionRow.strategy_id == "statarb"))
+        assert result.scalar_one().status == "open"
+    assert risk_gate.current_exposure == 1_000.0  # 1% bootstrap notional
+
+    import json
+
+    state = json.loads(await redis_client.get(position_state._key("statarb", "GS/C")))
+    assert state["direction"] == -1  # the signal shorts GS (the Y leg)
+
+    await position_state.record_closed(redis_client, "statarb", "GS/C")
+    assert await redis_client.get(position_state._key("statarb", "GS/C")) is None
 
 
 async def test_handle_signal_duplicate_is_a_no_op(session_factory):

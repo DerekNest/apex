@@ -152,11 +152,15 @@ CANDIDATE-status one.
 
 As of Phase 7, `RiskGate` looks up real `equity_stats` from
 `EquityStatsTracker` (see "Fills tracking" below) instead of a hardcoded
-`None` — but a pair with zero realized trades still gets `None` back and
-is still correctly rejected, since there's nothing to compute Kelly
-inputs from until at least one trade has actually closed. An
-already-LIVE strategy's *first-ever* trade on a given pair is therefore
-still rejected; the second one onward, once real fills exist, isn't.
+`None`. A pair needs `min_trades` (default 5) closed trades before those
+stats exist. Until then a LIVE strategy's pair is **bootstrap-sized**: a
+fixed 1% of capital on the Y leg (`bootstrap_notional_pct`, a policy
+default, not a validated number), still subject to the drawdown breaker,
+the dust floor and every other gate. An earlier version rejected every
+equity signal without stats, which was a deadlock — a pair can only
+build a trade history by trading — and this README wrongly said the
+second trade onward would size. A pair with enough history and no wins
+is rejected by Kelly; one that has never lost stays at bootstrap size.
 Prediction-market signals (`RegimeGatedTCNStrategy`) never needed
 `equity_stats` and clear sizing on their own; those then hit
 `PolymarketExecutionClient`'s deliberate `NotImplementedError` (logged as
@@ -328,11 +332,15 @@ Non-obvious things worth knowing if you extend this:
   StrategyRegistry connector that didn't exist before either) close this.
   Verified against real Alpaca data, not just written and assumed to
   work: 6 years / 22 symbols backfilled (33,132 rows), the real walk-forward
-  harness produced 3 real folds (Sharpe 1.112 / 1.180 / 1.901, mean 1.397 —
-  in the same range as the original StatisticalArbitrageEngine's ~1.499/1.434
-  mean/median OOS Sharpe, close enough to trust given this run trades a
-  fixed 22-ticker subset with no per-fold re-screening rather than the
-  original's full re-screened universe), and `statarb` genuinely
+  harness produced 3 real folds (Sharpe 1.112 / 1.180 / 1.901, mean 1.397).
+  **These are not comparable to the original StatisticalArbitrageEngine's
+  ~1.499/1.434 mean/median OOS Sharpe and should not be quoted beside
+  it**: this harness has no transaction costs and no position sizing,
+  books each trade's whole P&L on its exit day, and trades a fixed pair
+  list that was screened with hindsight rather than re-screened on each
+  fold's train window. It answers "is the raw signal positive out of
+  sample on these pairs", nothing stronger — and a single fold above
+  1.0 is all it takes to promote a strategy. And `statarb` genuinely
   transitioned `candidate → live` in `strategy_status_history` — the first
   real promotion in this system's history.
   **This does not mean signals will size yet** — see the fills/`equity_stats`
@@ -344,7 +352,7 @@ Non-obvious things worth knowing if you extend this:
   (`pair_screener.py`, 101 tickers / 8 sectors) was never ported into this
   codebase — the Phase 6 mandate's claim of "~118 stocks / 10 sectors" was
   off; corrected after reading the actual reference file rather than
-  trusting the number. Only the fixed 22-ticker/17-pair universe
+  trusting the number. Only the fixed 22-ticker/16-pair universe
   (`live_ranked_pairs.csv`) is backfilled and tradeable today.
 - `polymarket-ingest`'s scanner doesn't currently fetch recent trade
   history (only order-book depth), so `RegimeGatedTCNStrategy`'s
@@ -416,10 +424,43 @@ Non-obvious things worth knowing if you extend this:
   in `validation/registry.py` — was invisible to every unit test because
   the test double never populated `submitted_orders`; fixed in both the
   code and the test fake once the real `ExecutionEngine` exposed it live.
-  Still true: the very first trade on any given pair can't be Kelly-sized,
+  The first `min_trades` trades on any given pair can't be Kelly-sized,
   since `EquityStatsTracker` needs realized trades to have *already*
-  happened before it can produce a stats input — an unavoidable bootstrap
-  problem, not a bug.
+  happened — they are bootstrap-sized instead (see "Running the full
+  pipeline").
+- **FIXED after a code check (Dec 2026)** — five bugs in sizing and trade
+  flow, each with a regression test:
+  1. *Pairs were not hedged.* `size_equity_position` set `shares_x =
+     shares_y * hedge_ratio`, but the hedge ratio is the slope of
+     log(Y) on log(X), so it scales dollars, not shares. The GS/C trade
+     above shows it: ~$39.8k long GS against ~$4.7k short C. Sizing now
+     takes the X leg's price and holds `hedge_ratio` dollars of X per
+     dollar of Y. **That recorded trade was therefore mostly a long GS
+     position, not a spread.**
+  2. *No equity pair could ever start trading* — the stats deadlock,
+     fixed by bootstrap sizing (above).
+  3. *The live strategy lost track of its positions.* `StatArbStrategy`
+     marked a pair open the moment it emitted an entry, before the risk
+     gate ruled on it. Risk & Execution now records open positions in
+     Redis (`common/position_state.py`) and the strategy reconciles
+     against that before each decision; it also adopts open positions
+     after a restart.
+  4. *Every buy-NO Polymarket signal was rejected* — sized with the YES
+     probabilities, so Kelly came out negative. The NO contract is now
+     sized on its own probability and price.
+  5. *Live did not match what was validated.* Live re-fit the hedge
+     ratio daily; validation fits it on the train window and holds it.
+     Both now go through `common.spread_model.fixed_hedge_spread`, live
+     refits every 252 bars while flat, and the strategy is seeded from
+     `daily_bars` at startup instead of needing 40 live trading days.
+     Run `ingestion.equities.backfill --incremental` before starting
+     `signal_service`.
+  Not changed, and worth knowing: `CrossMarketStrategy` still marks its
+  own state before approval (same pattern as 3); EQR/ESS is in
+  `live_ranked_pairs.csv` and in the walk-forward but is blacklisted at
+  the risk gate; the exposure cap counts only the Y-leg notional; and
+  the ported entry rule can re-enter the day after a stop-out while |z|
+  is still above the stop level.
 - The dashboard's `Operator` role is trimmed to `operator`/`viewer`, and
   nothing currently distinguishes them — every route uses `require_any`
   (any authenticated operator). `require_role`/`require_operator` are

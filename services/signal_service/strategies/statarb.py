@@ -18,6 +18,27 @@ This keeps the ported math honest to what was actually validated instead
 of quietly changing the strategy's real-world behavior by porting it into
 a faster loop.
 
+**The hedge ratio is held fixed, as in validation.** The walk-forward
+harness fits the hedge ratio on the train window and applies it unchanged
+for the whole test year (validation/statarb_fold_backtest.py). An earlier
+version of this strategy re-estimated it every day with a rolling
+regression, so the z-scores it traded on were not the ones that were
+validated. It now fits the hedge once from the history available before
+the decision day (`common.spread_model.fixed_hedge_spread`, the same
+function validation calls) and refits only after `HEDGE_REFIT_BARS`
+trading days, and only while flat — the live analogue of moving to the
+next fold.
+
+**History is seeded, state is reconciled.** `seed_closes` pre-loads stored
+daily bars (signal_service/main.py reads them from `daily_bars`) so the
+first decision does not wait `zscore_window` live days and a restart does
+not start from nothing. `redis_url` enables the open-position feedback in
+common/position_state.py: before each decision the strategy checks what
+Risk & Execution actually holds for the pair and corrects its own state,
+so a rejected entry no longer leaves it believing in a position. Both are
+optional; without them the strategy behaves as a self-contained state
+machine (tests, or a run with no Redis/Postgres).
+
 **Position sizing is intentionally not here.** The original's `vol_mult`
 regime-based size modifier was dead code in the source (`int(1 * 0.5) or 1`
 truncates to 0, which is falsy, so `or 1` always wins — it never actually
@@ -31,10 +52,12 @@ from __future__ import annotations
 
 import csv
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from common.contracts import MarketEvent, MarketEventType
@@ -48,7 +71,8 @@ from common.signal_contracts import (
     StatisticalBasisType,
     deterministic_signal_id,
 )
-from common.spread_model import compute_spread, detect_regime
+from common.position_state import OpenPositionState, make_sync_position_reader
+from common.spread_model import compute_spread, detect_regime, fixed_hedge_spread
 
 from ..strategy import Strategy
 
@@ -66,6 +90,7 @@ DEFAULT_ZSCORE_WINDOW = 40
 DEFAULT_HEDGE_METHOD = "ols"
 TIME_STOP_BARS = 45
 BUFFER_MAXLEN = 300  # comfortably more than detect_regime's 126-day lookback
+HEDGE_REFIT_BARS = 252  # one walk-forward test window (validation/walk_forward.py's test_years=1)
 
 
 @dataclass
@@ -81,6 +106,15 @@ class _PairConfig:
 class _PairState:
     position: int = 0  # -1, 0, +1 spread position
     hold_count: int = 0
+    hedge_ratio: float | None = None  # fixed once fit; see module docstring
+    bars_since_hedge_fit: int = 0
+
+
+def universe_tickers(csv_path: Path | None = None) -> list[str]:
+    tickers: set[str] = set()
+    for p in _load_pairs(csv_path or DEFAULT_PAIRS_CSV):
+        tickers.update((p.ticker_y, p.ticker_x))
+    return sorted(tickers)
 
 
 def _load_pairs(csv_path: Path) -> list[_PairConfig]:
@@ -111,6 +145,9 @@ class StatArbStrategy(Strategy):
         stop_z: float = DEFAULT_STOP_Z,
         zscore_window: int = DEFAULT_ZSCORE_WINDOW,
         hedge_method: str = DEFAULT_HEDGE_METHOD,
+        seed_closes: dict[str, list[tuple[date, float]]] | None = None,
+        redis_url: str | None = None,
+        position_reader: Callable[[str], OpenPositionState | None] | None = None,
     ):
         self.entry_z = entry_z
         self.exit_z = exit_z
@@ -127,6 +164,18 @@ class StatArbStrategy(Strategy):
         self._bars = DailyBarAggregator(buffer_maxlen=BUFFER_MAXLEN)
         self._pair_state: dict[str, _PairState] = {p.pair_name: _PairState() for p in self._pairs}
         self._pair_last_evaluated_day: dict[str, date] = {}
+
+        for symbol, closes in (seed_closes or {}).items():
+            if symbol in self._pairs_by_symbol:
+                self._bars.seed(symbol, closes)
+
+        # Built here, not passed in: this runs inside the worker process
+        # after unpickling, and a live Redis connection can't cross that
+        # boundary (same reasoning as regime_reader.py). `position_reader`
+        # is the in-process injection point for tests.
+        self._position_reader = position_reader
+        if self._position_reader is None and redis_url:
+            self._position_reader = make_sync_position_reader(redis_url, self.strategy_id)
 
     def on_market_event(self, event: MarketEvent) -> Signal | None:
         if event.event_type != MarketEventType.EQUITY_QUOTE:
@@ -172,7 +221,22 @@ class StatArbStrategy(Strategy):
         if len(price_y) < self.zscore_window:
             return None
 
-        spread_df = compute_spread(price_y, price_x, window=self.zscore_window, hedge_method=self.hedge_method)
+        state = self._pair_state[pair.pair_name]
+        self._reconcile_with_execution(pair, state, price_y.index)
+
+        if state.hedge_ratio is None or (state.position == 0 and state.bars_since_hedge_fit >= HEDGE_REFIT_BARS):
+            # Fit on history BEFORE the day being decided, exactly as the
+            # walk-forward fits on train and decides on test.
+            fitted = self._fit_hedge(price_y.iloc[:-1], price_x.iloc[:-1])
+            if fitted is None and state.hedge_ratio is None:
+                return None
+            if fitted is not None:
+                state.hedge_ratio = fitted
+                state.bars_since_hedge_fit = 0
+        state.bars_since_hedge_fit += 1
+        hedge_ratio = state.hedge_ratio
+
+        spread_df = fixed_hedge_spread(np.log(price_y), np.log(price_x), hedge_ratio, self.zscore_window)
         spread_df = spread_df.dropna(subset=["zscore_smoothed"])
         if spread_df.empty:
             return None
@@ -181,8 +245,6 @@ class StatArbStrategy(Strategy):
         regime = regimes.iloc[-1]
 
         z_prev = spread_df["zscore_smoothed"].iloc[-1]
-        hedge_ratio = float(spread_df["hedge_ratio"].iloc[-1])
-        state = self._pair_state[pair.pair_name]
 
         # min_hold: ported from signal_generator.py's actual computation
         # (rolling std of the z-score's own 60-bar volatility) — note this
@@ -198,9 +260,48 @@ class StatArbStrategy(Strategy):
 
         return self._build_signal(pair, completed_day, z_prev, hedge_ratio, regime, action)
 
+    def _fit_hedge(self, price_y: pd.Series, price_x: pd.Series) -> float | None:
+        if len(price_y) < self.zscore_window:
+            return None
+        hedges = compute_spread(price_y, price_x, window=self.zscore_window, hedge_method=self.hedge_method)["hedge_ratio"].dropna()
+        return float(hedges.iloc[-1]) if not hedges.empty else None
+
+    def _reconcile_with_execution(self, pair: _PairConfig, state: _PairState, bar_days: pd.Index) -> None:
+        """Make `state` agree with what Risk & Execution actually holds
+        for this pair (common/position_state.py). No reader configured, or
+        Redis unreachable: keep the in-memory state — a failed lookup is
+        not evidence that the position is gone."""
+        if self._position_reader is None:
+            return
+        try:
+            actual = self._position_reader(pair.pair_name)
+        except Exception:
+            logger.warning("open-position lookup failed for %s — keeping in-memory state", pair.pair_name, exc_info=True)
+            return
+
+        if actual is None:
+            if state.position != 0:
+                # The entry was rejected or never filled, or the position
+                # was closed outside this strategy. Either way: flat.
+                logger.info("%s: strategy state was %+d but no open position exists — resetting to flat", pair.pair_name, state.position)
+                state.position = 0
+                state.hold_count = 0
+            return
+
+        if state.position != actual["direction"]:
+            # A position this process doesn't remember (restart, respawned
+            # worker) or a close that has not gone through. Adopt it, with
+            # the hold count rebuilt from the bars since it was opened.
+            opened_on = date.fromisoformat(actual["opened_on"])
+            state.position = actual["direction"]
+            state.hold_count = max(1, sum(1 for d in bar_days if d >= opened_on))
+            logger.info("%s: adopted open position %+d from execution (held %d bars)", pair.pair_name, state.position, state.hold_count)
+
     def _decide(self, state: _PairState, regime: str, z_prev: float, min_hold: int) -> str | None:
         """Returns "open_long" | "open_short" | "close" | None. Mutates
-        `state` in place. Same rule ordering as signal_generator.py's
+        `state` in place — optimistically: an entry is assumed to go
+        through, and `_reconcile_with_execution` corrects that on the next
+        evaluation if it did not. Same rule ordering as signal_generator.py's
         generate_signals: breakdown-force-close, then stop-loss, then
         time-stop, then normal exit, then entry."""
         if regime == "breakdown":

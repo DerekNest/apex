@@ -29,12 +29,20 @@ async def test_current_stats_computes_win_rate_and_avg_win_loss(redis_client):
     assert stats.avg_loss == pytest.approx((-50.0 - 25.0) / 2)
 
 
-async def test_current_stats_none_when_all_wins_or_all_losses(redis_client):
+async def test_one_sided_history_is_reported_not_hidden(redis_client):
+    """All-wins and all-losses used to both come back as None, which made
+    a pair that only ever lost indistinguishable from one with no history
+    (and so eligible for bootstrap sizing forever)."""
     tracker = EquityStatsTracker(redis_client, min_trades=3)
-    for pnl in [10.0, 20.0, 30.0]:  # all wins — spread_kelly_size can't use avg_loss=0
+    for pnl in [10.0, 20.0, 30.0]:
         await tracker.record_trade("GS/C", pnl)
+    for pnl in [-10.0, -20.0, -30.0]:
+        await tracker.record_trade("PSX/VLO", pnl)
 
-    assert await tracker.current_stats("GS/C") is None
+    winners = await tracker.current_stats("GS/C")
+    assert (winners.win_rate, winners.avg_win, winners.avg_loss) == (1.0, pytest.approx(20.0), 0.0)
+    losers = await tracker.current_stats("PSX/VLO")
+    assert (losers.win_rate, losers.avg_win, losers.avg_loss) == (0.0, 0.0, pytest.approx(-20.0))
 
 
 async def test_window_actually_evicts_old_trades(redis_client):
@@ -53,7 +61,7 @@ async def test_pairs_are_tracked_independently(redis_client):
     await tracker.record_trade("GS/C", 100.0)
     await tracker.record_trade("PSX/VLO", -50.0)
 
-    assert await tracker.current_stats("PSX/VLO") is None  # all-loss, no win data yet
+    assert (await tracker.current_stats("PSX/VLO")).avg_win == 0.0  # GS/C's win is not PSX/VLO's
     await tracker.record_trade("PSX/VLO", 50.0)
     stats = await tracker.current_stats("PSX/VLO")
     assert stats.avg_win == pytest.approx(50.0)

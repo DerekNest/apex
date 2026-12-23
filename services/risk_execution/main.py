@@ -39,12 +39,12 @@ check rejects anything that isn't LIVE. Even for an already-LIVE equity
 strategy, `RiskGate` now looks up real `equity_stats` from
 `EquityStatsTracker` instead of a hardcoded None — but a *pair* with no
 realized trade history yet (every pair, until this system has actually
-closed `min_trades` round-trips on it) still gets `None` back and is
-still correctly rejected for "no trailing win/loss stats supplied." This
-is the same honest bootstrap problem as before, just backed by a real
-mechanism now instead of no mechanism at all: the first few trades on any
-given pair still can't be Kelly-sized, because there's nothing to compute
-Kelly inputs from until trades have actually closed.
+closed `min_trades` round-trips on it) still gets `None` back. RiskGate
+then gives it a small fixed bootstrap size rather than rejecting it
+(rejecting was a deadlock: no trades without stats, no stats without
+trades). Each opened position is also recorded in Redis
+(common/position_state.py) so the strategy can see whether its entry
+actually went through, and cleared again when the position closes.
 """
 
 from __future__ import annotations
@@ -69,6 +69,8 @@ from validation.registry import StrategyRegistry
 from .alpaca_execution_client import AlpacaExecutionClient
 from .config import RiskExecutionSettings, resolve_alpaca_base_url
 from .correlated_groups import build_correlated_group_limits
+from common import position_state
+
 from .equity_stats import EquityStatsTracker
 from .execution import ExecutionEngine
 from .fills_poller import poll_loop
@@ -221,6 +223,7 @@ async def _handle_signal(
     entry_id: str,
     data: dict,
     equity_stats_tracker: EquityStatsTracker | None = None,
+    position_state_redis=None,
 ) -> None:
     signal = Signal.model_validate(data)
 
@@ -237,14 +240,17 @@ async def _handle_signal(
     status = await registry.get_status(signal.strategy_id)
 
     price_y = None
+    price_x = None
     equity_stats = None
     if signal.legs and signal.legs[0].instrument.asset_class == "equity":
         price_y = price_cache.get(signal.legs[0].instrument.symbol)
+        if len(signal.legs) > 1:
+            price_x = price_cache.get(signal.legs[1].instrument.symbol)
         if equity_stats_tracker is not None:
             pair_name = "/".join(leg.instrument.symbol for leg in signal.legs)
             equity_stats = await equity_stats_tracker.current_stats(pair_name)
 
-    decision = risk_gate.evaluate_signal(signal, status, equity_stats=equity_stats, price_y=price_y)
+    decision = risk_gate.evaluate_signal(signal, status, equity_stats=equity_stats, price_y=price_y, price_x=price_x)
 
     if not decision.approved:
         logger.info(
@@ -298,6 +304,19 @@ async def _handle_signal(
             session.add(OrderRow(order_id=ref.order_id, position_id=result.position.position_id, symbol=ref.symbol, intent="open"))
         await session.commit()
 
+    if position_state_redis is not None and len(signal.legs) == 2 and signal.legs[0].instrument.asset_class == "equity":
+        # Tell the strategy the position really exists (see
+        # common/position_state.py). Keyed by the INTENDED pair even on a
+        # partial entry: a naked leg should keep the strategy from opening
+        # the same pair again until a human has dealt with it.
+        await position_state.record_open(
+            position_state_redis,
+            signal.strategy_id,
+            "/".join(leg.instrument.symbol for leg in signal.legs),
+            1 if signal.legs[0].direction == Direction.LONG else -1,
+            result.position.opened_at.date(),
+        )
+
     await _sync_risk_limits(session_factory, risk_gate, correlated_limits)
     logger.info("position opened", extra={"strategy_id": signal.strategy_id, "position_id": str(result.position.position_id)})
 
@@ -318,6 +337,7 @@ async def run(settings: RiskExecutionSettings) -> None:
         dd_soft_limit=settings.max_drawdown * 0.5,
         dd_hard_limit=settings.max_drawdown,
         portfolio_max_exposure_pct=settings.portfolio_max_exposure_pct,
+        bootstrap_notional_pct=settings.bootstrap_notional_pct,
     )
     await _sync_risk_limits(session_factory, risk_gate, correlated_limits)
 
@@ -327,6 +347,7 @@ async def run(settings: RiskExecutionSettings) -> None:
 
     async def _on_realized_trade(strategy_id: str, pair_name: str, pnl: float, notional: float) -> None:
         await equity_stats_tracker.record_trade(pair_name, pnl)
+        await position_state.record_closed(redis_client, strategy_id, pair_name)
         # notional=0 shouldn't happen (a closed leg always has a nonzero
         # entry_price*quantity), but guards against a divide-by-zero
         # rather than trusting that invariant blindly.
@@ -350,7 +371,7 @@ async def run(settings: RiskExecutionSettings) -> None:
 
         async def _signal_handler(entry_id: str, data: dict) -> None:
             await _handle_signal(
-                session_factory, registry, risk_gate, execution_engine, price_cache, correlated_limits, entry_id, data, equity_stats_tracker
+                session_factory, registry, risk_gate, execution_engine, price_cache, correlated_limits, entry_id, data, equity_stats_tracker, redis_client
             )
 
         async def _price_handler(entry_id: str, data: dict) -> None:
