@@ -520,7 +520,7 @@ Two distinct mechanisms, at different cost/frequency points:
   StatArb pairs re-fit/re-score nightly after market close (rolling
   trailing window, reusing the existing walk-forward harness — window
   length is whatever the ported harness already uses, e.g. the same
-  lookback that produced the 1.47 OOS Sharpe; not re-deriving this,
+  lookback StatisticalArbitrageEngine's harness used; not re-deriving this,
   porting it); Polymarket/TCN strategies re-score on a shorter cycle
   (e.g. every 4–6 hours, since prediction markets move faster and have
   shorter-lived edges) — exact cadence per strategy type is a config value,
@@ -692,10 +692,11 @@ to do that correctly:
 1. **Alpaca client** from StatisticalArbitrageEngine — auth flow, rate-limit
    handling, and whatever paper-account order/data interface you're
    already using.
-2. **Walk-forward harness** — the actual validation code that produced the
-   1.47 OOS Sharpe, so Validation ports it rather than reimplementing
-   walk-forward logic that then produces different numbers than your
-   proven results.
+2. **Walk-forward harness** — the actual validation code from
+   StatisticalArbitrageEngine, so Validation ports it rather than
+   reimplementing walk-forward logic that then produces different numbers.
+   (That repo has since withdrawn the Sharpe ratio this document used to
+   quote and reports no demonstrated edge.)
 3. **TF-IDF text-signal pipeline** from Arbiter, plus whatever Polymarket
    client it already uses.
 4. **Discord webhook alerting code** from sports-arb-bot — the exact

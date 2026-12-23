@@ -1,4 +1,7 @@
+import csv
+
 from risk_execution.correlated_groups import (
+    DEFAULT_PAIRS_CSV,
     PAIR_BLACKLIST,
     CorrelatedGroupTracker,
     build_correlated_group_limits,
@@ -56,3 +59,10 @@ def test_tracker_ignores_tickers_outside_configured_universe():
     tracker = CorrelatedGroupTracker()
     # a ticker not in live_ranked_pairs.csv has no configured cap
     assert tracker.would_breach(["NOTATICKER", "ALSO_NOT"]) is None
+
+
+def test_no_blacklisted_pair_in_the_traded_universe():
+    with open(DEFAULT_PAIRS_CSV, newline="") as f:
+        pairs = [row["pair"] for row in csv.DictReader(f)]
+    assert pairs
+    assert [p for p in pairs if is_blacklisted(p)] == []

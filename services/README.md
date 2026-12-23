@@ -1,4 +1,9 @@
-# APEX services
+# APEX services: detailed notes
+
+Start with the [project README](../README.md) for what APEX is and how to run it.
+This page keeps the longer setup notes, the history of each phase and the bugs
+found along the way. Results of past runs are recorded as they were seen at the
+time and are not reproduced by CI.
 
 Five services, sharing `common/`:
 
@@ -15,7 +20,8 @@ Five services, sharing `common/`:
   Postgres tables, a strategy-agnostic walk-forward harness
   (`walk_forward.py`, ported fold-splitting/stitching) with a StatArb-
   specific fold backtester built on top of it, Sharpe/Brier scoring, and
-  the continuous live decay monitor (Redis-backed rolling window).
+  a decay monitor (Redis-backed rolling window) that records returns;
+  nothing calls its demotion check yet.
 - `risk_execution/` (Phase 4) — the sole broker-credential holder
   (ARCHITECTURE.md §1.4): `RiskGate` unifies two real, independently-
   ported Kelly sizers (equity spread-Kelly + binary-market Kelly) and one
@@ -58,15 +64,18 @@ sizing math, TF-IDF engine, and the TCN model/pipeline.
 
 ```
 python -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-cp ingestion/.env.example ingestion/.env   # fill in ALPACA_*, NEWS_API_KEY, etc.
+cp ingestion/.env.example .env   # read from the directory you run in; fill in ALPACA_*, NEWS_API_KEY, etc.
 ```
 
 Everything is run and tested from this directory (`apex/services/`), not
 from inside `ingestion/`, `signal_service/`, or `validation/` — that's what
 makes `common.*` imports resolve the same way for every service.
 
-`validation/`'s tests need a real Postgres reachable at
-`TEST_DATABASE_URL` (default `postgresql+asyncpg://apex:apex_dev@localhost:55432/apex`).
+The `validation/`, `ingestion/`, `risk_execution/` and `dashboard/` tests
+need a real Postgres. The first three read
+`TEST_DATABASE_URL` (default `postgresql+asyncpg://apex:apex_dev@localhost:55432/apex`),
+and the dashboard's app reads `DATABASE_URL` (default
+`postgresql://apex:apex_dev@localhost:55432/apex`).
 Locally:
 
 ```
@@ -106,7 +115,10 @@ Redis you have running and `uvicorn dashboard.main:app --reload` directly
 from `apex/services/` (needs `apex/services/` on the path, same as every
 other service — run it from there, not from inside `dashboard/`).
 
-No operators exist until you create one:
+No operators exist until you create one. The dashboard's own default
+database is the test one on `:55432`, so set
+`DATABASE_URL=postgresql://apex:apex_dev@localhost:5432/apex` (no
+`+asyncpg`: the dashboard uses a sync driver) before running this:
 
 ```python
 from dashboard.app.db.session import SessionLocal
@@ -124,6 +136,8 @@ db.commit()
 export DATABASE_URL="postgresql+asyncpg://apex:apex_dev@localhost:5432/apex"   # docker-compose's `db` service (see below) — NOT :55432, see "Careful:" below
 export REDIS_URL="redis://localhost:6379/0"
 
+# Tables are created by the dashboard backend (or, for the validation tables
+# only, by backfill.py). Start the backend once before these.
 .venv/bin/python -m validation.main       # registers statarb/cross_market/regime_gated_tcn
 .venv/bin/python -m signal_service.main   # consumes market-events, dispatches, publishes signals
 .venv/bin/python -m risk_execution.main   # consumes signals, gates, executes, persists
@@ -152,11 +166,17 @@ CANDIDATE-status one.
 
 As of Phase 7, `RiskGate` looks up real `equity_stats` from
 `EquityStatsTracker` (see "Fills tracking" below) instead of a hardcoded
-`None` — but a pair with zero realized trades still gets `None` back and
-is still correctly rejected, since there's nothing to compute Kelly
-inputs from until at least one trade has actually closed. An
-already-LIVE strategy's *first-ever* trade on a given pair is therefore
-still rejected; the second one onward, once real fills exist, isn't.
+`None`. A pair needs `min_trades` (default 5) closed trades before those
+stats exist. Until then a LIVE strategy's pair is **bootstrap-sized**: a
+fixed 1% of capital on the Y leg (`bootstrap_notional_pct`, a policy
+default, not a validated number), still subject to the drawdown breaker,
+the dust floor and every other gate. The short leg has to be whole
+shares, so a pair whose short leg costs more than its share of that 1%
+is rejected until capital or the percentage is raised. An earlier version rejected every
+equity signal without stats, which was a deadlock — a pair can only
+build a trade history by trading — and this README wrongly said the
+second trade onward would size. A pair with enough history and no wins
+is rejected by Kelly; one that has never lost stays at bootstrap size.
 Prediction-market signals (`RegimeGatedTCNStrategy`) never needed
 `equity_stats` and clear sizing on their own; those then hit
 `PolymarketExecutionClient`'s deliberate `NotImplementedError` (logged as
@@ -180,10 +200,11 @@ export ALPACA_API_SECRET=...
 ```
 
 Verified for real: 6yr/22-symbol backfill → 33,132 rows in `daily_bars`;
-`run_statarb_walk_forward` produced 3 real folds (Sharpe 1.112 / 1.180 /
-1.901) and `statarb` transitioned `candidate → live` in
+`run_statarb_walk_forward` scored 3 folds above the threshold and `statarb`
+transitioned `candidate → live` in
 `strategy_status_history` — confirmed by querying Postgres directly, not
-just reading the log line that claims it. `SHARPE_PASS_THRESHOLD = 1.0` in
+just reading the log line that claims it. The fold scores are not
+evidence of an edge; see "Known gaps" for why they are not quoted here. `SHARPE_PASS_THRESHOLD = 1.0` in
 `run_statarb_walk_forward.py` is a first-cut policy default, not a number
 that exists anywhere else in this codebase or ARCHITECTURE.md — see that
 module's docstring.
@@ -204,8 +225,9 @@ before. It polls every pending `OrderRow` via `GET /v2/orders/{id}`
 (`fills_poll_interval_s`, default 30s), populates real
 `PositionLeg.entry_price` on entry fills, and realizes PnL + closes the
 `Position` once every leg of a close has filled — feeding both
-`EquityStatsTracker` (per-pair Kelly inputs) and `DecayMonitor` (the
-Sharpe tripwire from Phase 3) from the real result.
+`EquityStatsTracker` (per-pair Kelly inputs) and `DecayMonitor` (which
+records the return; nothing acts on it yet) from the real result. An entry
+whose orders all die without a fill is closed as never opened.
 
 **Schema note if you already ran Phase 6 against a real `db` instance
 before this phase**: `fills` gained a required `broker_order_id` column
@@ -243,8 +265,8 @@ docker-compose.yml has no Redis service at all — added for APEX in
 
 Bus and decay-monitor tests run against `fakeredis`, not a real Redis.
 `RegimeGatedTCNStrategy`'s tests load the real trained checkpoint
-(`signal_service/strategies/data/tcn_weights.pt`) directly. `validation/`'s
-tests need the real Postgres described above (or `SKIP_PG_TESTS=1`).
+(`signal_service/strategies/data/tcn_weights.pt`) directly. The database
+tests need the Postgres described above (or `SKIP_PG_TESTS=1`).
 
 Non-obvious things worth knowing if you extend this:
 
@@ -326,25 +348,27 @@ Non-obvious things worth knowing if you extend this:
   (deep + `--incremental` modes, upserts into the new `daily_bars` table)
   and `validation/run_statarb_walk_forward.py` (the walk_forward →
   StrategyRegistry connector that didn't exist before either) close this.
-  Verified against real Alpaca data, not just written and assumed to
-  work: 6 years / 22 symbols backfilled (33,132 rows), the real walk-forward
-  harness produced 3 real folds (Sharpe 1.112 / 1.180 / 1.901, mean 1.397 —
-  in the same range as the original StatisticalArbitrageEngine's ~1.499/1.434
-  mean/median OOS Sharpe, close enough to trust given this run trades a
-  fixed 22-ticker subset with no per-fold re-screening rather than the
-  original's full re-screened universe), and `statarb` genuinely
-  transitioned `candidate → live` in `strategy_status_history` — the first
-  real promotion in this system's history.
-  **This does not mean signals will size yet** — see the fills/`equity_stats`
-  gap below, which is the actual remaining blocker now that LIVE is
-  reachable. No cron/scheduler runs the nightly re-fit ARCHITECTURE.md §4
+  Run once against real Alpaca data: 6 years / 22 symbols backfilled
+  (33,132 rows), 3 folds scored, and `statarb` moved `candidate → live` in
+  `strategy_status_history`.
+  **The fold Sharpe ratios from that run have been removed from this page
+  because they are not evidence of an edge.** The harness has no
+  transaction costs and no position sizing, and books each trade's whole
+  P&L on its exit day. Its fixed pair list was chosen with hindsight, and
+  at the time it included EQR/ESS, which the risk gate would never have
+  traded. The original
+  StatisticalArbitrageEngine has withdrawn its own published figures and
+  now reports no demonstrated edge. A single fold above 1.0 is all it
+  takes to promote a strategy here, so LIVE means "passed this gate" and
+  nothing stronger.
+  No cron/scheduler runs the nightly re-fit ARCHITECTURE.md §4
   calls for either; `--incremental` exists for when one does, but building
   that scheduler is separate, larger work than this backfill job.
   Also worth knowing: the full pair-screening universe
   (`pair_screener.py`, 101 tickers / 8 sectors) was never ported into this
   codebase — the Phase 6 mandate's claim of "~118 stocks / 10 sectors" was
   off; corrected after reading the actual reference file rather than
-  trusting the number. Only the fixed 22-ticker/17-pair universe
+  trusting the number. Only the fixed 22-ticker/15-pair universe
   (`live_ranked_pairs.csv`) is backfilled and tradeable today.
 - `polymarket-ingest`'s scanner doesn't currently fetch recent trade
   history (only order-book depth), so `RegimeGatedTCNStrategy`'s
@@ -388,8 +412,7 @@ Non-obvious things worth knowing if you extend this:
   idempotent fill tracking; `EquityStatsTracker` (per-pair trailing
   win/loss, Redis-backed like `DecayMonitor`) feeding real `equity_stats`
   into `RiskGate`; `DecayMonitor` finally wired to a real fills feed.
-  206/206 tests pass against real Postgres, **and verified end-to-end
-  against a real Alpaca paper fill** — a real GS/C spread was opened
+  **Verified end-to-end against a real Alpaca paper fill** — a real GS/C spread was opened
   (GS bought @ $1053.96, C shorted @ $138.78), both entry fills landed
   and populated real `entry_price` values, a close signal was submitted
   and both close fills landed (GS sold @ $1052.91, C bought back @
@@ -416,20 +439,71 @@ Non-obvious things worth knowing if you extend this:
   in `validation/registry.py` — was invisible to every unit test because
   the test double never populated `submitted_orders`; fixed in both the
   code and the test fake once the real `ExecutionEngine` exposed it live.
-  Still true: the very first trade on any given pair can't be Kelly-sized,
+  The first `min_trades` trades on any given pair can't be Kelly-sized,
   since `EquityStatsTracker` needs realized trades to have *already*
-  happened before it can produce a stats input — an unavoidable bootstrap
-  problem, not a bug.
+  happened — they are bootstrap-sized instead (see "Running the full
+  pipeline").
+- **FIXED after a code check (Dec 2026)** — five bugs in sizing and trade
+  flow, each with a regression test:
+  1. *Pairs were not hedged.* `size_equity_position` set `shares_x =
+     shares_y * hedge_ratio`, but the hedge ratio is the slope of
+     log(Y) on log(X), so it scales dollars, not shares. The GS/C trade
+     above shows it: ~$39.8k long GS against ~$4.7k short C. Sizing now
+     takes the X leg's price and holds `hedge_ratio` dollars of X per
+     dollar of Y. **That recorded trade was therefore mostly a long GS
+     position, not a spread.**
+  2. *No equity pair could ever start trading* — the stats deadlock,
+     fixed by bootstrap sizing (above).
+  3. *The live strategy lost track of its positions.* `StatArbStrategy`
+     marked a pair open the moment it emitted an entry, before the risk
+     gate ruled on it. Risk & Execution now records open positions in
+     Redis (`common/position_state.py`) and the strategy reconciles
+     against that before each decision; it also adopts open positions
+     after a restart.
+  4. *Every buy-NO Polymarket signal was rejected* — sized with the YES
+     probabilities, so Kelly came out negative. The NO contract is now
+     sized on its own probability and price.
+  5. *Live did not match what was validated.* Live re-fit the hedge
+     ratio daily; validation fits it on the train window and holds it.
+     Both now go through `common.spread_model.fixed_hedge_spread`, live
+     refits every 252 bars while flat (or on a restart while flat), and
+     the strategy is seeded from
+     `daily_bars` at startup instead of needing 40 live trading days.
+     Run `ingestion.equities.backfill --incremental` before starting
+     `signal_service`.
+  A second review of those fixes (also Dec 2026) found and fixed more:
+  - Rounding a short leg down to whole shares broke the new dollar hedge,
+    and at bootstrap size could round it to zero and leave the long leg
+    open alone. Both legs now shrink together, or the pair is rejected.
+  - The exposure cap counted only the Y leg when opening but released both
+    legs when closing. It now counts both and releases what it recorded.
+  - Exposure lived only in memory, so a restart reset it to zero. It is
+    rebuilt from the open positions in Postgres at startup, as is the
+    Redis position state. A second entry on an open pair is refused.
+  - An entry that the broker rejected or expired stayed "open" forever.
+  - A restarted strategy refitted the hedge ratio under an open position.
+  - When pairs sharing a ticker completed on the same quote, only the
+    first one's signal was evaluated that day.
+  - `CrossMarketStrategy` had the same phantom-position bug as
+    `StatArbStrategy`, and EQR/ESS was traded in validation while being
+    blacklisted at the risk gate.
+  Still open: the ported entry rule can re-enter the day after a stop-out
+  while |z| is still above the stop level. `RiskGate.equity` is never
+  updated with realized P&L, so the drawdown breaker cannot trip.
+  `check_and_record_decay` is never called, so nothing demotes a LIVE
+  strategy automatically. A worker respawned after a hang is re-seeded with
+  the bars loaded when `signal_service` started, so restart the service
+  (after an incremental backfill) if that happens long after startup. If
+  one entry leg fills and the other dies at the broker, the position needs
+  manual review.
 - The dashboard's `Operator` role is trimmed to `operator`/`viewer`, and
   nothing currently distinguishes them — every route uses `require_any`
   (any authenticated operator). `require_role`/`require_operator` are
   built and tested (`dashboard/tests/test_rbac.py`) but unused until the
   first write-action exists to actually gate.
-- No visual/screenshot verification of the rendered frontend — confirmed
-  the dev server starts, every module transforms without error, `tsc
-  --noEmit` is clean, and the full auth+data flow works end-to-end via
-  curl against real seeded data, but nothing here can literally look at
-  rendered pixels in a browser to confirm layout/spacing/etc.
+- There are no automated tests for the frontend. CI type-checks and builds
+  it. The one manual look at the rendered pages found a bug (leg symbols
+  showing as a bare "/"), which is fixed.
 - `docker compose up db redis dashboard-backend` was actually run, not
   just written on faith — all three came up healthy and `/health` and
   `/api/auth/login` both responded correctly against the containerized

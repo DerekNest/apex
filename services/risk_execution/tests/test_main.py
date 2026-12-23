@@ -1,8 +1,12 @@
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import fakeredis
+import pytest
 from sqlalchemy import select
 
+from common import position_state
 from common.contracts import AssetClass, MarketEvent, MarketEventType, Venue
 from common.execution_contracts import Position, PositionLeg, PositionStatus
 from common.signal_contracts import (
@@ -15,8 +19,8 @@ from common.signal_contracts import (
     deterministic_signal_id,
 )
 from common.validation_contracts import StrategyStatus
-from risk_execution.execution import ExecutionResult, SubmittedOrderRef
-from risk_execution.main import _feed_price_cache, _handle_signal
+from risk_execution.execution import ExecutionEngine, ExecutionResult, SubmittedOrderRef
+from risk_execution.main import _feed_price_cache, _handle_signal, _restore_open_positions
 from risk_execution.models import OrderRow, PositionRow, SignalRow
 from risk_execution.risk_gate import RiskGate
 from risk_execution.correlated_groups import build_correlated_group_limits
@@ -220,7 +224,7 @@ async def test_handle_signal_live_binary_signal_persists_position_when_execution
     assert risk_gate.current_exposure > 0
 
 
-async def test_handle_signal_live_equity_signal_rejected_for_missing_stats(session_factory):
+async def test_handle_signal_live_equity_signal_rejected_without_hedge_leg_price(session_factory):
     registry = StrategyRegistry(session_factory)
     await registry.register("statarb")
     await registry.record_validation_result("statarb", NOW - timedelta(days=1), NOW, "sharpe", 1.2, 0.5)
@@ -234,7 +238,39 @@ async def test_handle_signal_live_equity_signal_rejected_for_missing_stats(sessi
 
     async with session_factory() as session:
         result = await session.execute(select(PositionRow).where(PositionRow.strategy_id == "statarb"))
-        assert result.first() is None  # no trailing stats -> RiskGate rejects before execution
+        assert result.first() is None  # no price for C -> can't size the hedge leg -> rejected before execution
+
+
+async def test_handle_signal_first_trade_on_a_pair_opens_and_is_reported_to_the_strategy(session_factory):
+    """No trailing stats yet (the pair has never traded): the signal is
+    bootstrap-sized rather than rejected, and the open position is
+    recorded where the strategy can see it."""
+    registry = StrategyRegistry(session_factory)
+    await registry.register("statarb")
+    await registry.record_validation_result("statarb", NOW - timedelta(days=1), NOW, "sharpe", 1.2, 0.5)
+
+    risk_gate = RiskGate(equity=100_000.0)
+    redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    signal = _equity_signal()
+
+    await _handle_signal(
+        session_factory, registry, risk_gate, _AlwaysExecutes(), {"GS": 450.0, "C": 60.0}, [], "0-1", signal.model_dump(mode="json"),
+        position_state_redis=redis_client,
+    )
+
+    async with session_factory() as session:
+        result = await session.execute(select(PositionRow).where(PositionRow.strategy_id == "statarb"))
+        assert result.scalar_one().status == "open"
+    # The fake engine only opens the GS leg: 1% of $100k, rounded down to 2
+    # whole shares at $450. The C leg was never submitted, so it isn't counted.
+    assert risk_gate.current_exposure == pytest.approx(900.0)
+
+    state = json.loads(await redis_client.get(position_state._key("statarb", "GS/C")))
+    assert state["hedge_ratio"] == 0.9
+    assert state["direction"] == -1  # the signal shorts GS (the Y leg)
+
+    await position_state.record_closed(redis_client, "statarb", "GS/C")
+    assert await redis_client.get(position_state._key("statarb", "GS/C")) is None
 
 
 async def test_handle_signal_duplicate_is_a_no_op(session_factory):
@@ -308,3 +344,60 @@ async def test_close_signal_duplicate_delivery_is_a_no_op(session_factory):
         result = await session.execute(select(OrderRow).where(OrderRow.position_id == position_id))
         orders = result.scalars().all()
     assert len(orders) == 2  # not 4 — second delivery was a no-op
+
+
+class _FakeAlpaca:
+    def __init__(self):
+        self.orders = []
+
+    async def submit_order(self, symbol, qty, side, **kwargs):
+        self.orders.append((symbol, qty, side))
+        return {"id": f"order-{len(self.orders)}"}
+
+
+async def _live_statarb(session_factory):
+    registry = StrategyRegistry(session_factory)
+    await registry.register("statarb")
+    await registry.record_validation_result("statarb", NOW - timedelta(days=1), NOW, "sharpe", 1.2, 0.5)
+    return registry
+
+
+async def test_first_trade_through_the_real_engine_is_hedged_and_counts_both_legs(session_factory):
+    registry = await _live_statarb(session_factory)
+    risk_gate = RiskGate(equity=100_000.0)
+    alpaca = _FakeAlpaca()
+    redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    args = (session_factory, registry, risk_gate, ExecutionEngine(alpaca), {"GS": 450.0, "C": 60.0}, [])
+
+    await _handle_signal(*args, "0-1", _equity_signal().model_dump(mode="json"), position_state_redis=redis_client)
+
+    assert alpaca.orders == [("GS", 2.0, "sell"), ("C", pytest.approx(13.5), "buy")]  # $900 short, 0.9 x $900 long
+    assert risk_gate.current_exposure == pytest.approx(900.0 + 810.0)
+
+    # A second entry on the pair while it is open must not stack, even
+    # though it is a new signal and Redis is not consulted here.
+    again = _equity_signal(discriminator="next-day").model_dump(mode="json")
+    await _handle_signal(*args, "0-2", again, position_state_redis=redis_client)
+    assert len(alpaca.orders) == 2
+
+
+async def test_restart_restores_exposure_and_position_state_from_postgres(session_factory):
+    registry = await _live_statarb(session_factory)
+    signal = _equity_signal()
+    await _handle_signal(
+        session_factory, registry, RiskGate(equity=100_000.0), ExecutionEngine(_FakeAlpaca()), {"GS": 450.0, "C": 60.0}, [], "0-1",
+        signal.model_dump(mode="json"),
+    )
+    async with session_factory() as session:  # as fills_poller does once the entry fills
+        row = (await session.execute(select(PositionRow))).scalar_one()
+        row.legs = [{**leg, "entry_price": price} for leg, price in zip(row.legs, ("451.00", "60.00"))]
+        await session.commit()
+
+    fresh_gate = RiskGate(equity=100_000.0)
+    empty_redis = fakeredis.FakeAsyncRedis(decode_responses=True)
+    assert await _restore_open_positions(session_factory, fresh_gate, empty_redis) == 1
+
+    assert fresh_gate.current_exposure == pytest.approx(2 * 451.0 + 13.5 * 60.0)
+    assert fresh_gate.correlated_tracker.current_utilization("GS") == 1
+    state = json.loads(await empty_redis.get(position_state._key("statarb", "GS/C")))
+    assert (state["direction"], state["hedge_ratio"]) == (-1, 0.9)

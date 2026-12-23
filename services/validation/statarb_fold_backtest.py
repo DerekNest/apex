@@ -43,7 +43,7 @@ import numpy as np
 import pandas as pd
 
 from common.signal_generator import extract_trades, generate_signals
-from common.spread_model import compute_spread, detect_regime
+from common.spread_model import compute_spread, detect_regime, fixed_hedge_spread
 from validation.metrics import annualized_sharpe
 from validation.walk_forward import FoldResult
 
@@ -91,28 +91,10 @@ def _seeded_test_spread(
 
     combined_log_y = pd.concat([train_tail_y, test_log_y])
     combined_log_x = pd.concat([train_tail_x, test_log_x])
-    combined_spread = combined_log_y - fixed_hedge * combined_log_x
+    combined_df = fixed_hedge_spread(combined_log_y, combined_log_x, fixed_hedge, window)
 
-    spread_mean_full = combined_spread.rolling(window, min_periods=window // 2).mean()
-    spread_std_full = combined_spread.rolling(window, min_periods=window // 2).std().replace(0, np.nan)
-    zscore_full = (combined_spread - spread_mean_full) / spread_std_full
-    zscore_sm_full = zscore_full.ewm(span=3, adjust=False).mean()
-
-    test_idx_set = set(test_prices.index)
-    mask = combined_spread.index.isin(test_idx_set)
-
-    test_spread_df = pd.DataFrame(
-        {
-            "log_y": combined_log_y[mask],
-            "log_x": combined_log_x[mask],
-            "hedge_ratio": fixed_hedge,
-            "spread": combined_spread[mask],
-            "spread_mean": spread_mean_full[mask],
-            "spread_std": spread_std_full[mask],
-            "zscore": zscore_full[mask],
-            "zscore_smoothed": zscore_sm_full[mask],
-        }
-    ).dropna(subset=["zscore_smoothed"])
+    mask = combined_df.index.isin(set(test_prices.index))
+    test_spread_df = combined_df[mask].dropna(subset=["zscore_smoothed"])
 
     return test_spread_df if len(test_spread_df) >= MIN_TEST_SPREAD_ROWS else None
 

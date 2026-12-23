@@ -34,8 +34,7 @@ def compute_spread(
 
     Defaults (window=40, hedge_method="ols") match
     StatisticalArbitrageEngine/config.py's `SignalConfig` daily-resolution
-    defaults — the ones the walk-forward-validated OOS Sharpe was actually
-    produced with, not arbitrary choices.
+    defaults, the ones that repo's backtests used.
 
     Returns a DataFrame with columns: log_y, log_x, hedge_ratio, spread,
     spread_mean, spread_std, zscore, zscore_smoothed.
@@ -62,6 +61,35 @@ def compute_spread(
     df["zscore_smoothed"] = df["zscore"].ewm(span=3, adjust=False).mean()
 
     return df
+
+
+def fixed_hedge_spread(log_y: pd.Series, log_x: pd.Series, hedge_ratio: float, window: int = 40) -> pd.DataFrame:
+    """Spread and rolling z-score for a hedge ratio that is held FIXED
+    (fit earlier, on data before this series' decision days) rather than
+    re-estimated every bar the way `compute_spread` does.
+
+    This is the construction the walk-forward validation scores
+    (validation/statarb_fold_backtest.py: hedge fit on the train window,
+    applied unchanged to the test window), and the live StatArbStrategy
+    uses the same function so that what trades is what was validated.
+    Same columns as `compute_spread`.
+    """
+    spread = log_y - hedge_ratio * log_x
+    spread_mean = spread.rolling(window, min_periods=window // 2).mean()
+    spread_std = spread.rolling(window, min_periods=window // 2).std().replace(0, np.nan)
+    zscore = (spread - spread_mean) / spread_std
+    return pd.DataFrame(
+        {
+            "log_y": log_y,
+            "log_x": log_x,
+            "hedge_ratio": hedge_ratio,
+            "spread": spread,
+            "spread_mean": spread_mean,
+            "spread_std": spread_std,
+            "zscore": zscore,
+            "zscore_smoothed": zscore.ewm(span=3, adjust=False).mean(),
+        }
+    )
 
 
 def _rolling_ols_hedge(log_y: pd.Series, log_x: pd.Series, window: int) -> pd.Series:

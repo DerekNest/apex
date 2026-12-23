@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python tests (Postgres 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: services
+    services:
+      # Mapped to 55432 because that is the test suite's default database
+      # port (see the conftest files). Redis is faked in the tests, so no
+      # Redis container is needed.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: apex
+          POSTGRES_HOST_AUTH_METHOD: trust # throwaway database, no password to store
+          POSTGRES_DB: apex
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U apex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12" # same version as dashboard/Dockerfile
+          cache: pip
+          cache-dependency-path: services/requirements*.txt
+      # CPU-only torch first, as in dashboard/Dockerfile: the default Linux
+      # wheel pulls in several GB of CUDA packages.
+      - run: pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q -rs
+
+  web:
+    name: Dashboard web build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/dashboard/web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: services/dashboard/web/package-lock.json
+      - run: npm ci
+      - run: npm run build # tsc, then vite build

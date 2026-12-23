@@ -42,13 +42,16 @@ import logging
 from dataclasses import dataclass, field
 
 from common.kelly_sizing import (
+    BOOTSTRAP_NOTIONAL_PCT,
     BinarySizingDecision,
     DrawdownMonitor,
     EquitySizingDecision,
     binary_kelly_size,
+    round_short_leg,
+    size_equity_bootstrap,
     size_equity_position,
 )
-from common.signal_contracts import Signal
+from common.signal_contracts import Direction, Signal
 from common.validation_contracts import StrategyStatus
 from risk_execution.correlated_groups import CorrelatedGroupTracker, is_blacklisted
 
@@ -83,7 +86,9 @@ class RiskGate:
         dd_hard_limit: float = 0.12,
         portfolio_max_exposure_pct: float = PORTFOLIO_MAX_EXPOSURE_PCT,
         correlated_tracker: CorrelatedGroupTracker | None = None,
+        bootstrap_notional_pct: float = BOOTSTRAP_NOTIONAL_PCT,
     ):
+        self.bootstrap_notional_pct = bootstrap_notional_pct
         self.equity = equity
         self.risk_per_trade = risk_per_trade
         self.kelly_fraction = kelly_fraction
@@ -91,6 +96,7 @@ class RiskGate:
         self.portfolio_max_exposure_pct = portfolio_max_exposure_pct
         self.correlated_tracker = correlated_tracker or CorrelatedGroupTracker()
         self._current_exposure = 0.0
+        self._open_notional: dict[str, float] = {}
 
     def evaluate_signal(
         self,
@@ -99,6 +105,7 @@ class RiskGate:
         *,
         equity_stats: EquityTrailingStats | None = None,
         price_y: float | None = None,
+        price_x: float | None = None,
     ) -> RiskDecision:
         if strategy_status is None:
             return RiskDecision(approved=False, reason=f"strategy {signal.strategy_id!r} is not registered with Validation")
@@ -125,7 +132,9 @@ class RiskGate:
 
         asset_class = signal.legs[0].instrument.asset_class
         if asset_class == "equity":
-            sizing = self._size_equity(signal, dd_scale, equity_stats, price_y)
+            sizing = self._size_equity(signal, dd_scale, equity_stats, price_y, price_x)
+            if len(signal.legs) == 2:
+                sizing = round_short_leg(sizing, y_is_short=signal.legs[0].direction == Direction.SHORT)
         else:
             sizing = self._size_binary(signal)
 
@@ -139,7 +148,7 @@ class RiskGate:
         # testing: a case with 79% utilized and an 80% cap approved a new
         # position it should have blocked, because the check ran before
         # sizing and had no way to know how much this position would add.
-        new_notional = sizing.notional_y if isinstance(sizing, EquitySizingDecision) else sizing.position_size_usd
+        new_notional = sizing.gross_notional if isinstance(sizing, EquitySizingDecision) else sizing.position_size_usd
         exposure_reason = self._check_portfolio_exposure(new_notional)
         if exposure_reason:
             return RiskDecision(approved=False, reason=exposure_reason, sizing=sizing)
@@ -162,13 +171,30 @@ class RiskGate:
         dd_scale: float,
         equity_stats: EquityTrailingStats | None,
         price_y: float | None,
+        price_x: float | None,
     ) -> EquitySizingDecision:
-        if equity_stats is None:
-            return EquitySizingDecision(approved=False, rejection_reason="no trailing win/loss stats supplied for equity sizing")
         if price_y is None or price_y <= 0:
             return EquitySizingDecision(approved=False, rejection_reason="no current price supplied for equity sizing")
+        if price_x is None or price_x <= 0:
+            return EquitySizingDecision(approved=False, rejection_reason="no current price supplied for the hedge (X) leg")
 
         hedge_ratio = next((leg.weight for leg in signal.legs if leg.weight is not None), 1.0)
+
+        # No Kelly inputs yet: either the pair has too few closed trades
+        # (equity_stats is None), or it has never lost (avg_loss == 0, so
+        # the Kelly payoff ratio is undefined). Both get the fixed
+        # bootstrap size — see size_equity_bootstrap. A pair with enough
+        # history and no wins still goes through Kelly and is rejected.
+        if equity_stats is None or (equity_stats.avg_loss == 0 and equity_stats.avg_win > 0):
+            return size_equity_bootstrap(
+                equity=self.equity,
+                hedge_ratio=hedge_ratio,
+                price_y=price_y,
+                price_x=price_x,
+                dd_scale=dd_scale,
+                bootstrap_notional_pct=self.bootstrap_notional_pct,
+            )
+
         return size_equity_position(
             equity=self.equity,
             win_rate=equity_stats.win_rate,
@@ -176,6 +202,7 @@ class RiskGate:
             avg_loss=equity_stats.avg_loss,
             hedge_ratio=hedge_ratio,
             price_y=price_y,
+            price_x=price_x,
             risk_per_trade=self.risk_per_trade,
             dd_scale=dd_scale,
             kelly_fraction=self.kelly_fraction,
@@ -189,6 +216,14 @@ class RiskGate:
         if p_market is None:
             return BinarySizingDecision(approved=False, rejection_reason="signal carries no p_market in supporting_metrics")
 
+        # Both numbers are quoted for the YES outcome. A SHORT leg means
+        # "buy NO", so the bet being sized is the NO contract: its model
+        # probability and its price are the complements. Without this a
+        # buy-NO signal (p_model < p_market by construction) always came
+        # out as negative Kelly and was rejected.
+        if signal.legs[0].direction == Direction.SHORT:
+            p_model, p_market = 1.0 - p_model, 1.0 - p_market
+
         return binary_kelly_size(p_model=p_model, p_market=p_market, bankroll=self.equity, kelly_fraction=self.kelly_fraction)
 
     def _check_portfolio_exposure(self, new_notional: float) -> str | None:
@@ -198,11 +233,18 @@ class RiskGate:
             return f"portfolio max exposure breached: ${projected:.2f} (existing ${self._current_exposure:.2f} + new ${new_notional:.2f}) > ${cap:.2f}"
         return None
 
-    def record_position_opened(self, tickers: list[str], notional: float) -> None:
+    def record_position_opened(self, tickers: list[str], notional: float, position_id: str | None = None) -> None:
+        """`notional` is gross (both legs). Pass `position_id` so that the
+        close releases exactly this amount: the caller at close time only
+        knows fill prices, and the difference would otherwise accumulate."""
+        if position_id is not None:
+            self._open_notional[position_id] = notional
         self.correlated_tracker.record_open(tickers)
         self._current_exposure += notional
 
-    def record_position_closed(self, tickers: list[str], notional: float) -> None:
+    def record_position_closed(self, tickers: list[str], notional: float, position_id: str | None = None) -> None:
+        if position_id is not None:
+            notional = self._open_notional.pop(position_id, notional)
         self.correlated_tracker.record_close(tickers)
         self._current_exposure = max(0.0, self._current_exposure - notional)
 

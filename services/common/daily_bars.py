@@ -23,6 +23,16 @@ class DailyBarAggregator:
         self._intraday_last_price: dict[str, float] = {}
         self._buffer_maxlen = buffer_maxlen
 
+    def seed(self, symbol: str, closes: list[tuple[date, float]]) -> None:
+        """Pre-load stored daily closes (oldest first) so a strategy does
+        not have to sit through `window` live trading days before its
+        first decision, and does not lose its history on every restart.
+        Call before any tick for `symbol` has been fed."""
+        buf = self._closes.setdefault(symbol, deque(maxlen=self._buffer_maxlen))
+        for day, price in sorted(closes):
+            if not buf or day > buf[-1][0]:
+                buf.append((day, float(price)))
+
     def roll(self, symbol: str, day: date, price: float) -> date | None:
         """Feed one tick for `symbol`. Returns the day that just completed
         if this tick's date differs from the last-seen date for this
@@ -39,7 +49,12 @@ class DailyBarAggregator:
             return None
 
         completed_day = self._current_day[symbol]
-        self._closes[symbol].append((completed_day, self._intraday_last_price[symbol]))
+        buf = self._closes[symbol]
+        close = (completed_day, self._intraday_last_price[symbol])
+        if buf and buf[-1][0] == completed_day:
+            buf[-1] = close  # a seeded bar for the same day: the live close wins
+        elif not buf or completed_day > buf[-1][0]:
+            buf.append(close)
         self._current_day[symbol] = day
         self._intraday_last_price[symbol] = price
         return completed_day

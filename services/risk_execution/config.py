@@ -33,6 +33,10 @@ class RiskExecutionSettings(BaseIngestionSettings):
     kelly_fraction: float = 0.5  # half-Kelly, both asset classes
     max_drawdown: float = 0.12  # hard limit; soft limit is max_drawdown * 0.5 (backtester.py's real wiring)
     portfolio_max_exposure_pct: float = 0.80
+    # Y-leg notional, as a fraction of capital, for a pair with no usable
+    # Kelly history yet (see common/kelly_sizing.size_equity_bootstrap).
+    # A policy default, not a validated number.
+    bootstrap_notional_pct: float = 0.01
 
     # ── Alpaca (equities) ──────────────────────────────────────────────
     alpaca_api_key: str = ""

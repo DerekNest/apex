@@ -71,6 +71,11 @@ DEAD_STATUSES = {"canceled", "expired", "rejected"}
 # than fills_poller importing equity_stats.py/DecayMonitor directly.
 RealizedTradeCallback = Callable[[str, str, float, float], Awaitable[None]]
 
+# strategy_id, pair_name — an entry whose orders all died without a fill.
+# Separate from RealizedTradeCallback because it is not a trade and must
+# not count towards a pair's win/loss history.
+EntryVoidedCallback = Callable[[str, str], Awaitable[None]]
+
 
 async def _pending_orders(session) -> list[OrderRow]:
     result = await session.execute(select(OrderRow).where(OrderRow.resolved_at.is_(None)))
@@ -160,7 +165,7 @@ async def _maybe_close_position(session, risk_gate: RiskGate, position_id) -> tu
         closed_notional += abs(entry_qty) * entry_price
 
     tickers = [leg["instrument"]["symbol"] for leg in position_row.legs]
-    risk_gate.record_position_closed(tickers, float(closed_notional))
+    risk_gate.record_position_closed(tickers, float(closed_notional), position_id=str(position_id))
 
     position_row.status = "closed"
     position_row.closed_at = datetime.now(timezone.utc)
@@ -171,12 +176,39 @@ async def _maybe_close_position(session, risk_gate: RiskGate, position_id) -> tu
     return position_row.strategy_id, pair_name, realized_pnl, closed_notional
 
 
+async def _maybe_void_entry(session, risk_gate: RiskGate, position_id) -> tuple[str, str] | None:
+    """If every entry order for this position died without a single fill,
+    the position never existed. Marks it closed with zero PnL, releases
+    its exposure, and returns (strategy_id, pair_name). Left open instead,
+    the strategy would believe it holds the pair and eventually send
+    "closing" orders that open a new position in the opposite direction."""
+    entry_orders = (
+        (await session.execute(select(OrderRow).where(OrderRow.position_id == position_id, OrderRow.intent == "open"))).scalars().all()
+    )
+    if any(o.resolved_at is None for o in entry_orders):
+        return None
+    any_fill = (await session.execute(select(FillRow).where(FillRow.position_id == position_id))).scalars().first()
+    if any_fill is not None:
+        logger.error("position %s has one filled leg and one dead entry order: it is unhedged and needs manual review", position_id)
+        return None
+
+    position_row = await session.get(PositionRow, position_id)
+    if position_row is None or position_row.status != "open":
+        return None
+    tickers = [leg["instrument"]["symbol"] for leg in position_row.legs]
+    risk_gate.record_position_closed(tickers, 0.0, position_id=str(position_id))
+    position_row.status = "closed"
+    position_row.closed_at = datetime.now(timezone.utc)
+    return position_row.strategy_id, "/".join(tickers)
+
+
 async def _poll_one_order(
     order: OrderRow,
     alpaca_client: AlpacaExecutionClient,
     session_factory: async_sessionmaker,
     risk_gate: RiskGate,
     on_realized_trade: RealizedTradeCallback | None,
+    on_entry_voided: EntryVoidedCallback | None = None,
 ) -> None:
     alpaca_order = await alpaca_client.get_order(order.order_id)
     if alpaca_order is None:
@@ -184,11 +216,20 @@ async def _poll_one_order(
     status = alpaca_order.get("status")
 
     if status in DEAD_STATUSES:
+        partially_filled = Decimal(str(alpaca_order.get("filled_qty") or 0)) > 0
+        voided = None
         async with session_factory() as session:
             row = await session.get(OrderRow, order.order_id)
             row.resolved_at = datetime.now(timezone.utc)
+            if order.intent == "open":
+                if partially_filled:
+                    await _upsert_fill(session, order, alpaca_order)
+                await session.flush()
+                voided = await _maybe_void_entry(session, risk_gate, order.position_id)
             await session.commit()
-        logger.info("order %s (%s) reached dead status %s — no fill", order.order_id, order.symbol, status)
+        logger.info("order %s (%s) reached dead status %s (partially filled: %s)", order.order_id, order.symbol, status, partially_filled)
+        if voided is not None and on_entry_voided is not None:
+            await on_entry_voided(*voided)
         return
 
     if status != "filled":
@@ -217,13 +258,14 @@ async def poll_once(
     session_factory: async_sessionmaker,
     risk_gate: RiskGate,
     on_realized_trade: RealizedTradeCallback | None = None,
+    on_entry_voided: EntryVoidedCallback | None = None,
 ) -> None:
     async with session_factory() as session:
         pending = await _pending_orders(session)
 
     for order in pending:
         try:
-            await _poll_one_order(order, alpaca_client, session_factory, risk_gate, on_realized_trade)
+            await _poll_one_order(order, alpaca_client, session_factory, risk_gate, on_realized_trade, on_entry_voided)
         except Exception:
             # One malformed/unexpected Alpaca response must not take down
             # the whole poll pass — every other pending order still needs
@@ -240,10 +282,11 @@ async def poll_loop(
     interval_s: float,
     stop_event,
     on_realized_trade: RealizedTradeCallback | None = None,
+    on_entry_voided: EntryVoidedCallback | None = None,
 ) -> None:
     while not stop_event.is_set():
         try:
-            await poll_once(alpaca_client, session_factory, risk_gate, on_realized_trade)
+            await poll_once(alpaca_client, session_factory, risk_gate, on_realized_trade, on_entry_voided)
         except Exception:
             logger.exception("fills poll pass failed")
         try:

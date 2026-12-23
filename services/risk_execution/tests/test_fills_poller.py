@@ -211,3 +211,47 @@ async def test_poll_once_continues_past_one_orders_failure(session_factory):
 
         good_order = await session.get(OrderRow, "order-good")
         assert good_order.resolved_at is not None
+
+
+async def test_entry_that_never_fills_is_voided(session_factory):
+    position_id = uuid4()
+    await _insert_position(session_factory, position_id)
+    await _insert_order(session_factory, "order-GS", position_id, "GS", "open")
+    await _insert_order(session_factory, "order-C", position_id, "C", "open")
+    risk_gate = RiskGate(equity=100_000.0)
+    risk_gate.record_position_opened(["GS", "C"], 1_900.0, position_id=str(position_id))
+
+    voided, realized = [], []
+
+    async def on_voided(*args):
+        voided.append(args)
+
+    async def on_realized(*args):
+        realized.append(args)
+
+    alpaca = _FakeAlpaca({"order-GS": {"status": "rejected"}, "order-C": {"status": "accepted"}})
+    await poll_once(alpaca, session_factory, risk_gate, on_realized, on_voided)
+    assert voided == []  # C might still fill
+
+    alpaca = _FakeAlpaca({"order-C": {"status": "expired", "filled_qty": "0"}})
+    await poll_once(alpaca, session_factory, risk_gate, on_realized, on_voided)
+
+    assert voided == [("statarb", "GS/C")]
+    assert realized == []  # not a trade, so not part of the pair's history
+    assert risk_gate.current_exposure == 0.0
+    async with session_factory() as session:
+        assert (await session.get(PositionRow, position_id)).status == "closed"
+
+
+async def test_partially_filled_then_canceled_entry_is_not_voided(session_factory):
+    position_id = uuid4()
+    await _insert_position(session_factory, position_id)
+    await _insert_order(session_factory, "order-GS", position_id, "GS", "open")
+    alpaca = _FakeAlpaca({"order-GS": {"status": "canceled", "side": "buy", "filled_qty": "40", "filled_avg_price": "450.00"}})
+
+    await poll_once(alpaca, session_factory, RiskGate(equity=100_000.0))
+
+    async with session_factory() as session:
+        assert (await session.get(PositionRow, position_id)).status == "open"
+        fill = (await session.execute(select(FillRow).where(FillRow.broker_order_id == "order-GS"))).scalar_one()
+        assert fill.quantity == Decimal("40")

@@ -18,21 +18,18 @@ independent offset tracking on the same underlying data.
 **What this does NOT do — read before assuming strategies will trade.**
 Registering a strategy with Validation puts it at CANDIDATE, not LIVE.
 Promotion to LIVE requires a real walk-forward pass to succeed
-(validation/walk_forward.py), which for StatArb needs years of historical
-daily bars nothing in this codebase ingests yet — equities-ingest streams
-*live* quotes only. So immediately after starting this, every strategy
-sits at CANDIDATE, generates signals that get recorded (risk_execution's
-job) but never sized, exactly as ARCHITECTURE.md's core guarantee
-("confidence is never sufficient authorization") requires. This isn't a
-bug in the wiring — see services/README.md for the historical-backfill
-gap that's the actual next piece of work if you want strategies to reach
-LIVE for real.
+(validation/run_statarb_walk_forward.py, after ingestion/equities/backfill.py
+has loaded daily bars). Until then every strategy sits at CANDIDATE and
+generates signals that get recorded (risk_execution's job) but never sized,
+exactly as ARCHITECTURE.md's core guarantee ("confidence is never sufficient
+authorization") requires.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import date
 
 import redis.asyncio as redis
 
@@ -49,7 +46,8 @@ from .regime_classifier import RegimeClassifier, publish_current_regime
 from .runtime import StrategySupervisor
 from .strategies.cross_market import CrossMarketStrategy
 from .strategies.regime_gated_tcn import RegimeGatedTCNStrategy
-from .strategies.statarb import StatArbStrategy
+from .strategies.statarb import BUFFER_MAXLEN as STATARB_SEED_BARS
+from .strategies.statarb import StatArbStrategy, universe_tickers
 
 SOURCE = "signal-service"
 MARKET_EVENT_STREAM = "market-events"
@@ -115,6 +113,33 @@ async def _regime_publish_loop(
             pass
 
 
+async def _load_seed_closes(session_factory) -> dict[str, list[tuple[date, float]]]:
+    """Stored daily closes for StatArb's universe, handed to the strategy
+    worker as plain picklable data. Without them the strategy needs
+    `zscore_window` live trading days before its first decision. A missing
+    table or an unreachable database is not fatal — the strategy just
+    starts unseeded, as it always did — but it is logged loudly, because
+    it also means the hedge ratio will be fit on live ticks only.
+
+    Run `ingestion.equities.backfill --incremental` before starting this
+    service: any trading day missing between the last stored bar and
+    today is simply absent from the series."""
+    from validation.bars_loader import load_prices
+
+    try:
+        prices = await load_prices(session_factory, universe_tickers())
+    except Exception:
+        logger.warning("could not load daily_bars to seed StatArb — starting unseeded", exc_info=True)
+        return {}
+    if prices.empty:
+        logger.warning("daily_bars has no aligned history for the StatArb universe — starting unseeded (run backfill.py)")
+        return {}
+
+    prices = prices.tail(STATARB_SEED_BARS)
+    logger.info("seeding StatArb with %d daily bars x %d symbols (through %s)", len(prices), len(prices.columns), prices.index[-1].date())
+    return {symbol: [(ts.date(), float(px)) for ts, px in prices[symbol].items()] for symbol in prices.columns}
+
+
 async def run(settings: SignalServiceSettings) -> None:
     redis_client = redis.from_url(settings.redis_url, decode_responses=True)
     bus = EventBus(redis_client)
@@ -124,8 +149,8 @@ async def run(settings: SignalServiceSettings) -> None:
     registry = StrategyRegistry(session_factory, discord_webhook_url=settings.discord_webhook_url)
 
     supervisor = StrategySupervisor(timeout_s=settings.dispatch_timeout_s, error_budget_threshold=settings.error_budget_threshold)
-    supervisor.register(StatArbStrategy)
-    supervisor.register(CrossMarketStrategy)
+    supervisor.register(StatArbStrategy, seed_closes=await _load_seed_closes(session_factory), redis_url=settings.redis_url)
+    supervisor.register(CrossMarketStrategy, redis_url=settings.redis_url)
     supervisor.register(RegimeGatedTCNStrategy, regime_redis_url=settings.redis_url)
 
     for strategy_cls in STRATEGY_CLASSES:

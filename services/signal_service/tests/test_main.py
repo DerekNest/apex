@@ -135,3 +135,31 @@ async def test_feed_regime_classifier_ingests_prediction_market_events_only():
     equity_event = _equity_event()
     await _feed_regime_classifier(classifier, "0-99", equity_event.model_dump(mode="json"))
     assert classifier.tracked_market_count == 1  # unchanged — equity events are ignored
+
+
+async def test_seed_closes_come_from_stored_bars(monkeypatch):
+    import pandas as pd
+
+    from signal_service.main import STATARB_SEED_BARS, _load_seed_closes
+
+    index = pd.date_range("2024-01-01", periods=STATARB_SEED_BARS + 50, freq="D")
+    frame = pd.DataFrame({"GS": range(len(index)), "C": range(len(index))}, index=index)
+
+    async def load_prices(session_factory, symbols):
+        assert {"GS", "C"} <= set(symbols)
+        return frame
+
+    monkeypatch.setattr("validation.bars_loader.load_prices", load_prices)
+    seed = await _load_seed_closes(None)
+    assert len(seed["GS"]) == STATARB_SEED_BARS
+    assert seed["GS"][-1] == (index[-1].date(), float(len(index) - 1))
+
+
+async def test_unreachable_database_starts_the_strategy_unseeded(monkeypatch):
+    from signal_service.main import _load_seed_closes
+
+    async def load_prices(session_factory, symbols):
+        raise ConnectionError("no database")
+
+    monkeypatch.setattr("validation.bars_loader.load_prices", load_prices)
+    assert await _load_seed_closes(None) == {}

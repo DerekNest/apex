@@ -18,10 +18,10 @@ number that exists anywhere else in this codebase — Kelly-sizing off a
 win_rate computed from 1-2 trades is a statistically meaningless input
 (100% or 0% win rate from pure noise), and `spread_kelly_size` has no
 sanity check of its own against that. Below `min_trades`, `current_stats`
-returns None, which `RiskGate` already treats as "no trailing stats
-supplied" — the same honest rejection path used before this phase existed,
-just now with a real reason (too little history yet) instead of a
-placeholder (no mechanism at all).
+returns None, and `RiskGate` then sizes the pair at its small fixed
+bootstrap size (`common.kelly_sizing.size_equity_bootstrap`) instead of
+rejecting it — rejecting would be a deadlock, since a pair can only build
+this history by trading.
 """
 
 from __future__ import annotations
@@ -59,14 +59,14 @@ class EquityStatsTracker:
         pnls = [json.loads(r) for r in raw]
         wins = [p for p in pnls if p > 0]
         losses = [p for p in pnls if p <= 0]
-        if not wins or not losses:
-            # spread_kelly_size rejects a zero-loss or zero-win history
-            # outright (avg_loss >= 0 or avg_win <= 0 -> f=0) — returning
-            # None here is the same "no usable edge signal yet" outcome,
-            # just surfaced earlier with a clearer reason.
-            return None
 
+        # With enough trades the stats are always returned, including the
+        # one-sided cases (0.0 for the missing side). RiskGate tells them
+        # apart: no wins -> Kelly is 0 and the pair is rejected (enough
+        # evidence of no edge); no losses -> Kelly is undefined, the pair
+        # keeps its bootstrap size. Returning None for both (as before)
+        # made a pair that only ever lost look like one with no history.
         win_rate = len(wins) / len(pnls)
-        avg_win = sum(wins) / len(wins)
-        avg_loss = sum(losses) / len(losses)
+        avg_win = sum(wins) / len(wins) if wins else 0.0
+        avg_loss = sum(losses) / len(losses) if losses else 0.0
         return EquityTrailingStats(win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss)
