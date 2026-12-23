@@ -248,9 +248,13 @@ async def _poll_one_order(
             closed = await _maybe_close_position(session, risk_gate, order.position_id)
             await session.commit()
             logger.info("close fill recorded", extra={"order_id": order.order_id, "symbol": order.symbol})
-            if closed is not None and on_realized_trade is not None:
+            if closed is not None:
                 strategy_id, pair_name, pnl, notional = closed
-                await on_realized_trade(strategy_id, pair_name, float(pnl), float(notional))
+                # After the commit: if that fails, this order is polled again
+                # and the PnL would count twice.
+                risk_gate.record_realized_pnl(float(pnl))
+                if on_realized_trade is not None:
+                    await on_realized_trade(strategy_id, pair_name, float(pnl), float(notional))
 
 
 async def poll_once(

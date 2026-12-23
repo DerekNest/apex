@@ -20,7 +20,7 @@ from common.signal_contracts import (
 )
 from common.validation_contracts import StrategyStatus
 from risk_execution.execution import ExecutionEngine, ExecutionResult, SubmittedOrderRef
-from risk_execution.main import _feed_price_cache, _handle_signal, _restore_open_positions
+from risk_execution.main import _feed_price_cache, _handle_signal, _restore_equity, _restore_open_positions
 from risk_execution.models import OrderRow, PositionRow, SignalRow
 from risk_execution.risk_gate import RiskGate
 from risk_execution.correlated_groups import build_correlated_group_limits
@@ -401,3 +401,25 @@ async def test_restart_restores_exposure_and_position_state_from_postgres(sessio
     assert fresh_gate.correlated_tracker.current_utilization("GS") == 1
     state = json.loads(await empty_redis.get(position_state._key("statarb", "GS/C")))
     assert (state["direction"], state["hedge_ratio"]) == (-1, 0.9)
+
+
+async def test_restart_restores_equity_and_a_drawdown_halt_from_postgres(session_factory):
+    async with session_factory() as session:
+        # A gain, a 13% fall from the peak (past the 12% limit), and a
+        # recovery that is too small to lift the halt. Saved out of order.
+        for day, pnl in ((3, 4_000), (1, 10_000), (2, -14_300)):
+            closed_at = NOW + timedelta(days=day)
+            session.add(
+                PositionRow(
+                    position_id=uuid4(), strategy_id="statarb", linked_signal_ids=[], legs=[], status="closed",
+                    opened_at=NOW, closed_at=closed_at, realized_pnl=pnl, sizing_method="test", risk_checks_passed=[],
+                )
+            )
+        await session.commit()
+
+    gate = RiskGate(equity=100_000.0, dd_soft_limit=0.06, dd_hard_limit=0.12)
+    await _restore_equity(session_factory, gate)
+
+    assert gate.equity == 99_700.0
+    assert gate.dd_monitor.peak_equity == 110_000.0
+    assert gate.dd_monitor.halted

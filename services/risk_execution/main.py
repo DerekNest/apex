@@ -373,6 +373,16 @@ async def _restore_open_positions(session_factory, risk_gate: RiskGate, position
     return len(rows)
 
 
+async def _restore_equity(session_factory, risk_gate: RiskGate) -> None:
+    """Replays the results of all closed positions, in the order they closed.
+    RiskGate starts from the configured capital, so without this a restart
+    would forget every loss, the peak, and a drawdown halt."""
+    async with session_factory() as session:
+        closed = select(PositionRow.realized_pnl).where(PositionRow.status == "closed").order_by(PositionRow.closed_at)
+        for pnl in (await session.execute(closed)).scalars():
+            risk_gate.record_realized_pnl(float(pnl))
+
+
 async def run(settings: RiskExecutionSettings) -> None:
     redis_client = redis.from_url(settings.redis_url, decode_responses=True)
     bus = EventBus(redis_client)
@@ -392,7 +402,8 @@ async def run(settings: RiskExecutionSettings) -> None:
         bootstrap_notional_pct=settings.bootstrap_notional_pct,
     )
     n_restored = await _restore_open_positions(session_factory, risk_gate, redis_client)
-    logger.info("restored %d open positions from Postgres", n_restored)
+    await _restore_equity(session_factory, risk_gate)
+    logger.info("restored %d open positions and equity of $%.2f from Postgres", n_restored, risk_gate.equity)
     await _sync_risk_limits(session_factory, risk_gate, correlated_limits)
 
     price_cache: dict[str, float] = {}
