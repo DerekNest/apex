@@ -10,9 +10,9 @@ anywhere in this codebase.** ARCHITECTURE.md §1.3/§4 establish THAT
 Validation scores strategies and THAT there's a pass/fail threshold, but
 never pins a number — and grepping the whole repo for an existing Sharpe
 threshold turns up nothing (every test picks an arbitrary value ad hoc).
-1.0 is chosen loosely off the original StatisticalArbitrageEngine
-README's ~1.47 mean OOS Sharpe (comfortably above 1.0, so a real passing
-run should clear it) without claiming 1.0 itself is validated policy. This
+1.0 was picked by eye. Passing it is weak evidence: folds are cost-free and
+unsized, the pair list was chosen with hindsight, and one passing fold is
+enough to promote a CANDIDATE to LIVE. This
 is exactly the kind of number ARCHITECTURE.md §4 says should be "a config
 value, not hardcoded" once real data justifies tuning it — flagged here
 rather than silently presented as settled.

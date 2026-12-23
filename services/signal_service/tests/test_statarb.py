@@ -255,3 +255,28 @@ def test_live_signals_use_the_same_spread_as_validation():
         # rel 1e-3: the quote mid round-trips the price, and the smoothing starts from a different bar
         assert s.statistical_basis.supporting_metrics["hedge_ratio"] == pytest.approx(row["hedge_ratio"], rel=1e-3)
         assert s.statistical_basis.value == pytest.approx(row["zscore_smoothed"], rel=1e-3)
+
+
+def test_position_written_by_execution_is_readable_by_the_strategy(monkeypatch):
+    """Both ends of common/position_state.py against one Redis: the async
+    writer in Risk & Execution and the sync reader a worker builds itself."""
+    import asyncio
+    from datetime import date
+
+    import fakeredis
+    import redis
+
+    from common import position_state
+
+    server = fakeredis.FakeServer()
+    monkeypatch.setattr(redis, "from_url", lambda url, **kw: fakeredis.FakeRedis(server=server, **kw))
+    strategy = StatArbStrategy(redis_url="redis://unused")
+
+    async def write(action, *args):
+        client = fakeredis.FakeAsyncRedis(server=server, decode_responses=True)
+        await action(client, "statarb", "PSX/VLO", *args)
+
+    asyncio.run(write(position_state.record_open, -1, date(2024, 3, 1), 0.8))
+    assert strategy._position_reader("PSX/VLO") == {"direction": -1, "opened_on": "2024-03-01", "hedge_ratio": 0.8}
+    asyncio.run(write(position_state.record_closed))
+    assert strategy._position_reader("PSX/VLO") is None

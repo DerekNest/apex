@@ -18,15 +18,11 @@ independent offset tracking on the same underlying data.
 **What this does NOT do — read before assuming strategies will trade.**
 Registering a strategy with Validation puts it at CANDIDATE, not LIVE.
 Promotion to LIVE requires a real walk-forward pass to succeed
-(validation/walk_forward.py), which for StatArb needs years of historical
-daily bars nothing in this codebase ingests yet — equities-ingest streams
-*live* quotes only. So immediately after starting this, every strategy
-sits at CANDIDATE, generates signals that get recorded (risk_execution's
-job) but never sized, exactly as ARCHITECTURE.md's core guarantee
-("confidence is never sufficient authorization") requires. This isn't a
-bug in the wiring — see services/README.md for the historical-backfill
-gap that's the actual next piece of work if you want strategies to reach
-LIVE for real.
+(validation/run_statarb_walk_forward.py, after ingestion/equities/backfill.py
+has loaded daily bars). Until then every strategy sits at CANDIDATE and
+generates signals that get recorded (risk_execution's job) but never sized,
+exactly as ARCHITECTURE.md's core guarantee ("confidence is never sufficient
+authorization") requires.
 """
 
 from __future__ import annotations

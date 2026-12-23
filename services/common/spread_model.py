@@ -34,8 +34,7 @@ def compute_spread(
 
     Defaults (window=40, hedge_method="ols") match
     StatisticalArbitrageEngine/config.py's `SignalConfig` daily-resolution
-    defaults — the ones the walk-forward-validated OOS Sharpe was actually
-    produced with, not arbitrary choices.
+    defaults, the ones that repo's backtests used.
 
     Returns a DataFrame with columns: log_y, log_x, hedge_ratio, spread,
     spread_mean, spread_std, zscore, zscore_smoothed.
