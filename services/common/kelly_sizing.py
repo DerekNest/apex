@@ -8,8 +8,8 @@ Kelly adapted to spread P&L, half-Kelly by default) and
 `volatility_target_size` (size so each pair contributes equal daily vol to
 the portfolio). `size_equity_position` reproduces the exact combined
 formula from backtester.py's `_compute_position_size` — the formula that
-actually produced the validated 1.499 mean OOS Sharpe, not a re-derivation
-of "something like it":
+used in that repo's walk-forward backtest, not a re-derivation of
+"something like it" (that repo has since withdrawn its headline Sharpe):
 
     notional_y = equity * kelly_f * dd_scale * risk_per_trade / 0.02
     notional_y = min(notional_y, equity * 0.25)   # hard cap
@@ -34,7 +34,8 @@ flapping in and out of the halted state at the boundary).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +100,13 @@ class EquitySizingDecision:
     shares_x: float = 0.0
     kelly_fraction: float = 0.0
     rejection_reason: str = ""
+    notional_x: float = 0.0
+
+    @property
+    def gross_notional(self) -> float:
+        """Capital tied up by both legs, which is what an exposure cap has to
+        count: a short leg is exposure too."""
+        return self.notional_y + self.notional_x
 
 
 MIN_NOTIONAL_USD = 500.0  # backtester.py's dust floor
@@ -119,8 +127,9 @@ def size_equity_position(
     """Reproduces backtester.py's `_compute_position_size` combined
     formula exactly for the Y-leg notional — see module docstring for the
     exact expression. The X leg is sized by `_hedged_share_counts`."""
-    if price_x is None or price_x <= 0:
-        return EquitySizingDecision(approved=False, rejection_reason="no current price supplied for the hedge (X) leg")
+    hedge_problem = _hedge_problem(hedge_ratio, price_x)
+    if hedge_problem:
+        return EquitySizingDecision(approved=False, rejection_reason=hedge_problem)
     f = spread_kelly_size(win_rate, avg_win, avg_loss, kelly_fraction)
     if f <= 0:
         return EquitySizingDecision(approved=False, kelly_fraction=f, rejection_reason="kelly fraction <= 0 — no positive edge")
@@ -136,7 +145,20 @@ def size_equity_position(
         )
 
     shares_y, shares_x = _hedged_share_counts(notional_y, hedge_ratio, price_y, price_x)
-    return EquitySizingDecision(approved=True, notional_y=notional_y, shares_y=shares_y, shares_x=shares_x, kelly_fraction=f)
+    return EquitySizingDecision(
+        approved=True, notional_y=notional_y, notional_x=shares_x * price_x, shares_y=shares_y, shares_x=shares_x, kelly_fraction=f
+    )
+
+
+def _hedge_problem(hedge_ratio: float, price_x: float | None) -> str | None:
+    if price_x is None or price_x <= 0:
+        return "no current price supplied for the hedge (X) leg"
+    if hedge_ratio <= 0:
+        # The legs of a spread signal always point in opposite directions.
+        # With a negative slope both legs would have to point the same way
+        # to hold the spread, so there is no size that hedges this signal.
+        return f"hedge ratio {hedge_ratio:.4f} is not positive, so the two legs would not offset each other"
+    return None
 
 
 def _hedged_share_counts(notional_y: float, hedge_ratio: float, price_y: float, price_x: float) -> tuple[float, float]:
@@ -148,8 +170,38 @@ def _hedged_share_counts(notional_y: float, hedge_ratio: float, price_y: float, 
     trade (GS ~$1054, C ~$139) it put ~$39.8k of GS against ~$4.7k of C,
     i.e. an almost unhedged long."""
     shares_y = notional_y / price_y
-    shares_x = abs(hedge_ratio) * notional_y / price_x
+    shares_x = hedge_ratio * notional_y / price_x
     return shares_y, shares_x
+
+
+def round_short_leg(sizing: EquitySizingDecision, y_is_short: bool) -> EquitySizingDecision:
+    """Round the short leg down to whole shares and shrink the long leg by
+    the same proportion.
+
+    Alpaca rejects fractional short sales, so the short leg has to be a
+    whole number of shares. Rounding it alone would undo the dollar hedge,
+    and at bootstrap size (about $1,000 a leg) by a lot: a short leg of one
+    $1,054 share rounds to zero, which used to leave the long leg open with
+    no hedge at all. A pair whose short leg rounds to zero is rejected."""
+    if not sizing.approved:
+        return sizing
+    short_shares = sizing.shares_y if y_is_short else sizing.shares_x
+    # The tolerance keeps 34.0 stored as 33.999999999 from losing a share.
+    whole_shares = float(math.floor(short_shares + 1e-9))
+    if whole_shares < 1:
+        return replace(
+            sizing,
+            approved=False,
+            rejection_reason=f"short leg is {short_shares:.2f} shares, which rounds to zero whole shares, so the pair cannot be hedged at this size",
+        )
+    scale = whole_shares / short_shares
+    return replace(
+        sizing,
+        notional_y=sizing.notional_y * scale,
+        notional_x=sizing.notional_x * scale,
+        shares_y=whole_shares if y_is_short else sizing.shares_y * scale,
+        shares_x=sizing.shares_x * scale if y_is_short else whole_shares,
+    )
 
 
 BOOTSTRAP_NOTIONAL_PCT = 0.01
@@ -173,8 +225,9 @@ def size_equity_bootstrap(
     by the drawdown breaker and still subject to the dust floor and every
     other RiskGate check. `kelly_fraction` is reported as 0.0 so a
     bootstrap-sized position is distinguishable from a Kelly-sized one."""
-    if price_x is None or price_x <= 0:
-        return EquitySizingDecision(approved=False, rejection_reason="no current price supplied for the hedge (X) leg")
+    hedge_problem = _hedge_problem(hedge_ratio, price_x)
+    if hedge_problem:
+        return EquitySizingDecision(approved=False, rejection_reason=hedge_problem)
 
     notional_y = equity * bootstrap_notional_pct * dd_scale
     if notional_y < MIN_NOTIONAL_USD:
@@ -183,7 +236,9 @@ def size_equity_bootstrap(
             rejection_reason=f"bootstrap notional ${notional_y:.2f} below minimum ${MIN_NOTIONAL_USD:.2f} — dust order",
         )
     shares_y, shares_x = _hedged_share_counts(notional_y, hedge_ratio, price_y, price_x)
-    return EquitySizingDecision(approved=True, notional_y=notional_y, shares_y=shares_y, shares_x=shares_x, kelly_fraction=0.0)
+    return EquitySizingDecision(
+        approved=True, notional_y=notional_y, notional_x=shares_x * price_x, shares_y=shares_y, shares_x=shares_x, kelly_fraction=0.0
+    )
 
 
 # ---------------------------------------------------------------------------

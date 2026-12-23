@@ -199,3 +199,30 @@ def test_record_position_closed_frees_exposure_and_correlated_capacity():
     gate.record_position_closed(["AAA", "BBB"], notional=79_000.0)
     decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert decision.approved
+
+
+def test_exposure_cap_counts_both_legs():
+    """Bootstrap size is $1,000 of Y plus $900 of X, about $1,890 after
+    rounding. $1,500 of room fits the Y leg alone but not the pair."""
+    gate = RiskGate(equity=100_000.0, portfolio_max_exposure_pct=0.80)
+    gate.record_position_opened(["AAA", "BBB"], notional=78_500.0)
+    decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, price_y=100.0, price_x=50.0)
+    assert not decision.approved
+    assert "exposure" in decision.reason
+
+
+def test_closing_releases_exactly_what_opening_recorded():
+    gate = RiskGate(equity=100_000.0)
+    gate.record_position_opened(["GS", "C"], notional=1_900.0, position_id="a")
+    gate.record_position_opened(["PSX", "VLO"], notional=1_600.0, position_id="b")
+    gate.record_position_closed(["GS", "C"], notional=1_950.0, position_id="a")  # filled away from the quote
+    assert gate.current_exposure == 1_600.0
+
+
+def test_short_leg_is_whole_shares_and_still_hedged():
+    gate = RiskGate(equity=100_000.0)
+    signal = _equity_signal()
+    signal.legs[0].direction, signal.legs[1].direction = Direction.SHORT, Direction.LONG
+    sizing = gate.evaluate_signal(signal, StrategyStatus.LIVE, price_y=450.0, price_x=60.0).sizing
+    assert sizing.shares_y == 2.0
+    assert sizing.shares_x * 60.0 == pytest.approx(0.9 * sizing.shares_y * 450.0)

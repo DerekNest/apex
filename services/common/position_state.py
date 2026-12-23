@@ -2,9 +2,9 @@
 
 A strategy emits an entry and has no way to know whether the risk gate
 approved it: the two live in different processes, and the only link was
-one-way (signals stream). StatArbStrategy used to mark a pair as "in a
-position" the moment it emitted the entry, so a rejected entry left it
-believing in a position that never existed — it would not re-enter, and
+one-way (signals stream). Strategies used to mark a pair as "in a
+position" the moment it emitted the entry, so a rejected entry left them
+believing in a position that never existed: they would not re-enter, and
 later emitted a close for nothing.
 
 This module is the return path: Risk & Execution records, per
@@ -22,20 +22,25 @@ from __future__ import annotations
 
 import json
 from datetime import date
-from typing import Callable, TypedDict
+from typing import Callable, NotRequired, TypedDict
 
 
 class OpenPositionState(TypedDict):
     direction: int  # +1 long the spread (long Y), -1 short the spread
     opened_on: str  # ISO date
+    hedge_ratio: NotRequired[float]  # the ratio the position was opened with, if the strategy sent one
 
 
 def _key(strategy_id: str, pair_name: str) -> str:
     return f"open_position:{strategy_id}:{pair_name}"
 
 
-async def record_open(redis_client, strategy_id: str, pair_name: str, direction: int, opened_on: date) -> None:
+async def record_open(
+    redis_client, strategy_id: str, pair_name: str, direction: int, opened_on: date, hedge_ratio: float | None = None
+) -> None:
     payload: OpenPositionState = {"direction": direction, "opened_on": opened_on.isoformat()}
+    if hedge_ratio is not None:
+        payload["hedge_ratio"] = hedge_ratio
     await redis_client.set(_key(strategy_id, pair_name), json.dumps(payload))
 
 

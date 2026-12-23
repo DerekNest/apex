@@ -4,6 +4,7 @@ from common.kelly_sizing import (
     DrawdownMonitor,
     binary_kelly_size,
     compute_trade_cost,
+    round_short_leg,
     size_equity_bootstrap,
     size_equity_position,
     spread_kelly_size,
@@ -233,3 +234,29 @@ def test_drawdown_monitor_recovers_with_hysteresis():
     scale = dm.update(96_000.0)  # dd = 4% < 5%
     assert not dm.halted
     assert scale == 1.0
+
+
+def test_non_positive_hedge_ratio_is_rejected():
+    for hedge_ratio in (0.0, -0.4):
+        boot = size_equity_bootstrap(equity=100_000.0, hedge_ratio=hedge_ratio, price_y=100.0, price_x=100.0, dd_scale=1.0)
+        assert not boot.approved
+        assert "not positive" in boot.rejection_reason
+
+
+def test_round_short_leg_keeps_the_dollar_hedge():
+    raw = size_equity_bootstrap(equity=100_000.0, hedge_ratio=0.9, price_y=450.0, price_x=60.0, dd_scale=1.0)
+    d = round_short_leg(raw, y_is_short=True)
+    assert d.shares_y == 2.0  # $1,000 / $450 = 2.22 shares, rounded down
+    assert d.shares_x * 60.0 == pytest.approx(0.9 * d.shares_y * 450.0)
+    assert d.notional_y == pytest.approx(900.0)
+    assert d.gross_notional == pytest.approx(900.0 * 1.9)
+
+
+def test_round_short_leg_rejects_a_pair_whose_short_leg_rounds_to_zero():
+    """GS near $1,054 is more than the $1,000 bootstrap leg."""
+    raw = size_equity_bootstrap(equity=100_000.0, hedge_ratio=0.9, price_y=1053.96, price_x=138.78, dd_scale=1.0)
+    assert raw.approved
+    d = round_short_leg(raw, y_is_short=True)
+    assert not d.approved
+    assert "rounds to zero" in d.rejection_reason
+    assert round_short_leg(raw, y_is_short=False).shares_x == 6.0  # shorting C instead is fine

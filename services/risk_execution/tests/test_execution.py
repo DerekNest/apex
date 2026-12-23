@@ -218,3 +218,11 @@ async def test_close_position_reports_not_submitted_if_every_leg_fails():
 
     assert result.submitted is False
     assert result.submitted_orders == []
+
+
+async def test_no_order_is_sent_when_one_leg_rounds_to_zero_shares():
+    fake = _FakeAlpacaClient()
+    sizing = EquitySizingDecision(approved=True, notional_y=1_000.0, shares_y=0.95, shares_x=6.5)  # GS is short
+    result = await ExecutionEngine(alpaca_client=fake).execute(_equity_signal(), RiskDecision(approved=True, sizing=sizing))
+    assert result.submitted is False
+    assert fake.orders_submitted == []

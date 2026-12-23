@@ -3,8 +3,8 @@ StatisticalArbitrageEngine/signal_generator.py's entry/exit/stop state
 machine on top of common/spread_model.py.
 
 **Evaluation cadence — the one deliberate deviation from a literal port,
-and why:** StatisticalArbitrageEngine's validated 1.499 mean OOS Sharpe
-(walk_forward.py) was produced entirely on DAILY bars, and live_trader.py
+and why:** StatisticalArbitrageEngine's walk-forward
+backtest (walk_forward.py) ran entirely on DAILY bars, and live_trader.py
 is confirmed to run as a once-daily EOD batch job (Task Scheduler, market-
 on-close orders) — not an intraday strategy. This service's `on_market_event`
 interface is fired on every incoming equities-ingest quote tick (every few
@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import csv
 import logging
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -164,6 +165,7 @@ class StatArbStrategy(Strategy):
         self._bars = DailyBarAggregator(buffer_maxlen=BUFFER_MAXLEN)
         self._pair_state: dict[str, _PairState] = {p.pair_name: _PairState() for p in self._pairs}
         self._pair_last_evaluated_day: dict[str, date] = {}
+        self._pending: deque[Signal] = deque()
 
         for symbol, closes in (seed_closes or {}).items():
             if symbol in self._pairs_by_symbol:
@@ -178,22 +180,31 @@ class StatArbStrategy(Strategy):
             self._position_reader = make_sync_position_reader(redis_url, self.strategy_id)
 
     def on_market_event(self, event: MarketEvent) -> Signal | None:
+        # One quote can complete the day for several pairs that share a
+        # ticker (EQR is in three), but this interface returns one signal
+        # per event. The rest wait for the next quotes, seconds later. An
+        # earlier version returned the first signal and never evaluated
+        # the remaining pairs that day.
+        self._ingest_quote(event)
+        return self._pending.popleft() if self._pending else None
+
+    def _ingest_quote(self, event: MarketEvent) -> None:
         if event.event_type != MarketEventType.EQUITY_QUOTE:
-            return None
+            return
         symbol = event.symbol
         if symbol not in self._pairs_by_symbol:
-            return None
+            return
 
         bid = event.payload.get("bid")
         ask = event.payload.get("ask")
         if not bid or not ask:
-            return None
+            return
         mid = (bid + ask) / 2.0
         day = event.observed_at.date()
 
         completed_day = self._bars.roll(symbol, day, mid)
         if completed_day is None:
-            return None
+            return
 
         for pair in self._pairs_by_symbol[symbol]:
             if self._pair_last_evaluated_day.get(pair.pair_name) == completed_day:
@@ -203,8 +214,7 @@ class StatArbStrategy(Strategy):
             self._pair_last_evaluated_day[pair.pair_name] = completed_day
             signal = self._evaluate_pair(pair, completed_day)
             if signal is not None:
-                return signal
-        return None
+                self._pending.append(signal)
 
     def _both_legs_ready(self, pair: _PairConfig, completed_day: date) -> bool:
         return (
@@ -295,6 +305,10 @@ class StatArbStrategy(Strategy):
             opened_on = date.fromisoformat(actual["opened_on"])
             state.position = actual["direction"]
             state.hold_count = max(1, sum(1 for d in bar_days if d >= opened_on))
+            if actual.get("hedge_ratio") is not None:
+                # Keep judging the position on the spread it was opened on.
+                # Refitting here would move the z-score under an open trade.
+                state.hedge_ratio = actual["hedge_ratio"]
             logger.info("%s: adopted open position %+d from execution (held %d bars)", pair.pair_name, state.position, state.hold_count)
 
     def _decide(self, state: _PairState, regime: str, z_prev: float, min_hold: int) -> str | None:

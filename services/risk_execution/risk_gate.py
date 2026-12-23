@@ -47,6 +47,7 @@ from common.kelly_sizing import (
     DrawdownMonitor,
     EquitySizingDecision,
     binary_kelly_size,
+    round_short_leg,
     size_equity_bootstrap,
     size_equity_position,
 )
@@ -95,6 +96,7 @@ class RiskGate:
         self.portfolio_max_exposure_pct = portfolio_max_exposure_pct
         self.correlated_tracker = correlated_tracker or CorrelatedGroupTracker()
         self._current_exposure = 0.0
+        self._open_notional: dict[str, float] = {}
 
     def evaluate_signal(
         self,
@@ -131,6 +133,8 @@ class RiskGate:
         asset_class = signal.legs[0].instrument.asset_class
         if asset_class == "equity":
             sizing = self._size_equity(signal, dd_scale, equity_stats, price_y, price_x)
+            if len(signal.legs) == 2:
+                sizing = round_short_leg(sizing, y_is_short=signal.legs[0].direction == Direction.SHORT)
         else:
             sizing = self._size_binary(signal)
 
@@ -144,7 +148,7 @@ class RiskGate:
         # testing: a case with 79% utilized and an 80% cap approved a new
         # position it should have blocked, because the check ran before
         # sizing and had no way to know how much this position would add.
-        new_notional = sizing.notional_y if isinstance(sizing, EquitySizingDecision) else sizing.position_size_usd
+        new_notional = sizing.gross_notional if isinstance(sizing, EquitySizingDecision) else sizing.position_size_usd
         exposure_reason = self._check_portfolio_exposure(new_notional)
         if exposure_reason:
             return RiskDecision(approved=False, reason=exposure_reason, sizing=sizing)
@@ -229,11 +233,18 @@ class RiskGate:
             return f"portfolio max exposure breached: ${projected:.2f} (existing ${self._current_exposure:.2f} + new ${new_notional:.2f}) > ${cap:.2f}"
         return None
 
-    def record_position_opened(self, tickers: list[str], notional: float) -> None:
+    def record_position_opened(self, tickers: list[str], notional: float, position_id: str | None = None) -> None:
+        """`notional` is gross (both legs). Pass `position_id` so that the
+        close releases exactly this amount: the caller at close time only
+        knows fill prices, and the difference would otherwise accumulate."""
+        if position_id is not None:
+            self._open_notional[position_id] = notional
         self.correlated_tracker.record_open(tickers)
         self._current_exposure += notional
 
-    def record_position_closed(self, tickers: list[str], notional: float) -> None:
+    def record_position_closed(self, tickers: list[str], notional: float, position_id: str | None = None) -> None:
+        if position_id is not None:
+            notional = self._open_notional.pop(position_id, notional)
         self.correlated_tracker.record_close(tickers)
         self._current_exposure = max(0.0, self._current_exposure - notional)
 

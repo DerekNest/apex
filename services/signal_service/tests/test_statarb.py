@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import numpy as np
+import pytest
 
 from common.contracts import AssetClass, MarketEvent, MarketEventType, Venue
 from common.signal_contracts import Direction
@@ -200,3 +201,57 @@ def test_seeded_history_allows_a_decision_on_the_first_live_days():
 
     unseeded = StatArbStrategy(zscore_window=40)
     assert _run(unseeded, prices[seed_days:], START + timedelta(days=seed_days)) == []
+
+
+def test_adopted_position_keeps_the_hedge_ratio_it_was_opened_with():
+    prices = list(_pair_path(np.random.default_rng(42), 90, drift_from=80))
+    reader = lambda pair_name: {"direction": 1, "opened_on": "2024-03-17", "hedge_ratio": 0.77}
+    strategy = StatArbStrategy(zscore_window=40, position_reader=reader)
+    signals = _run(strategy, prices, START)
+    assert signals
+    assert {s.statistical_basis.supporting_metrics["hedge_ratio"] for _, s in signals} == {0.77}
+
+
+def test_pairs_sharing_a_ticker_all_get_their_signal():
+    """EQR/UDR, EQR/AVB and EQR/MAA dislocate on the same day and EQR is
+    the last quote in, so all three complete on one event."""
+    rng = np.random.default_rng(42)
+    paths = list(_pair_path(rng, 90, drift_from=80))
+    strategy = StatArbStrategy(zscore_window=40)
+    first_entry_day: dict[str, int] = {}
+    for i, (eqr, other) in enumerate(paths):
+        day = START + timedelta(days=i)
+        events = [_quote_event(t, day, other) for t in ("UDR", "AVB", "MAA")] + [_quote_event("EQR", day, eqr)]
+        events += [_quote_event("EQR", day, eqr)] * 2  # later quotes the same day
+        for s in map(strategy.on_market_event, events):
+            if s is not None and i >= 80 and _is_entry(s):
+                first_entry_day.setdefault(s.legs[1].instrument.symbol, i)
+    assert set(first_entry_day) == {"UDR", "AVB", "MAA"}
+    assert len(set(first_entry_day.values())) == 1
+
+
+def test_live_signals_use_the_same_spread_as_validation():
+    """Seeded with a train window and fed the test window day by day, the
+    live strategy must see the hedge ratio and z-score the walk-forward
+    harness computes for those days."""
+    import pandas as pd
+
+    from validation.statarb_fold_backtest import _seeded_test_spread
+
+    n_train = 252
+    prices = list(_pair_path(np.random.default_rng(7), n_train + 80, drift_from=n_train + 60))
+    index = pd.DatetimeIndex([START.replace(tzinfo=None) + timedelta(days=i) for i in range(len(prices))])
+    frame = pd.DataFrame(prices, columns=[PAIR_Y, PAIR_X], index=index)
+    validated = _seeded_test_spread(frame.iloc[:n_train], frame.iloc[n_train:], PAIR_Y, PAIR_X, 40, "ols")
+
+    seed = {sym: [(ts.date(), px) for ts, px in frame[sym].iloc[:n_train].items()] for sym in (PAIR_Y, PAIR_X)}
+    live = StatArbStrategy(zscore_window=40, seed_closes=seed)
+    signals = [s for _, s in _run(live, prices[n_train:], START + timedelta(days=n_train))]
+
+    compared = [s for s in signals if s.generated_at >= START + timedelta(days=n_train + 60)]
+    assert compared
+    for s in compared:
+        row = validated.loc[pd.Timestamp(s.generated_at.date())]
+        # rel 1e-3: the quote mid round-trips the price, and the smoothing starts from a different bar
+        assert s.statistical_basis.supporting_metrics["hedge_ratio"] == pytest.approx(row["hedge_ratio"], rel=1e-3)
+        assert s.statistical_basis.value == pytest.approx(row["zscore_smoothed"], rel=1e-3)

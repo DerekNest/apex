@@ -154,7 +154,7 @@ async def run(settings: SignalServiceSettings) -> None:
 
     supervisor = StrategySupervisor(timeout_s=settings.dispatch_timeout_s, error_budget_threshold=settings.error_budget_threshold)
     supervisor.register(StatArbStrategy, seed_closes=await _load_seed_closes(session_factory), redis_url=settings.redis_url)
-    supervisor.register(CrossMarketStrategy)
+    supervisor.register(CrossMarketStrategy, redis_url=settings.redis_url)
     supervisor.register(RegimeGatedTCNStrategy, regime_redis_url=settings.redis_url)
 
     for strategy_cls in STRATEGY_CLASSES:

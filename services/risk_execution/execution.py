@@ -120,19 +120,20 @@ class ExecutionEngine:
            track it rather than silently losing track of a real order.
         """
         sizing: EquitySizingDecision = decision.sizing
-        share_counts = [sizing.shares_y, sizing.shares_x]
+        share_counts = [
+            float(math.floor(shares)) if leg.direction == Direction.SHORT else shares
+            for leg, shares in zip(signal.legs, [sizing.shares_y, sizing.shares_x])
+        ]
+        # RiskGate already rounds the short leg and rejects a pair that
+        # can't be hedged. Checked again here, before any order goes out,
+        # because sending the other leg alone would be a naked position.
+        if any(shares <= 0 for shares in share_counts):
+            return ExecutionResult(submitted=False, reason="a leg rounds to zero shares, so no order was sent for either leg")
 
         legs: list[PositionLeg] = []
         submitted_orders: list[SubmittedOrderRef] = []
         any_leg_failed = False
         for leg, shares in zip(signal.legs, share_counts):
-            if leg.direction == Direction.SHORT:
-                shares = float(math.floor(shares))
-            if shares <= 0:
-                logger.error("sized quantity for %s rounds to zero shares after short-quantity flooring — skipping this leg", leg.instrument.symbol)
-                any_leg_failed = True
-                continue
-
             side = "buy" if leg.direction == Direction.LONG else "sell"
             order = await self._alpaca.submit_order(symbol=leg.instrument.symbol, qty=abs(shares), side=side)
             if order is None:

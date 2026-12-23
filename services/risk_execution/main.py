@@ -52,15 +52,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from decimal import Decimal
+from uuid import UUID
 
 import redis.asyncio as redis
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from common import position_state
 from common.bus import EventBus
 from common.contracts import MarketEvent, MarketEventType
 from common.db import make_engine, make_session_factory
 from common.execution_contracts import Position
+from common.kelly_sizing import EquitySizingDecision
 from common.logging import configure_logging
 from common.signal_contracts import Direction, Signal
 from validation.decay_monitor import DecayMonitor
@@ -69,12 +72,10 @@ from validation.registry import StrategyRegistry
 from .alpaca_execution_client import AlpacaExecutionClient
 from .config import RiskExecutionSettings, resolve_alpaca_base_url
 from .correlated_groups import build_correlated_group_limits
-from common import position_state
-
 from .equity_stats import EquityStatsTracker
 from .execution import ExecutionEngine
 from .fills_poller import poll_loop
-from .models import OrderRow, PositionRow, RiskLimitRow
+from .models import OrderRow, PositionRow, RiskLimitRow, SignalRow
 from .risk_gate import RiskGate
 from .signal_store import record_signal
 
@@ -237,6 +238,18 @@ async def _handle_signal(
         await _handle_close_signal(session_factory, execution_engine, signal)
         return
 
+    async with session_factory() as session:
+        already_open = await _find_open_position(session, signal.strategy_id, [leg.instrument.symbol for leg in signal.legs])
+    if already_open is not None:
+        # The strategy normally knows this from common/position_state.py.
+        # Postgres is the durable record, so it gets the last word if Redis
+        # was unreachable or lost its data.
+        logger.warning(
+            "entry signal rejected: this strategy already holds the pair",
+            extra={"strategy_id": signal.strategy_id, "signal_id": str(signal.signal_id), "position_id": str(already_open.position_id)},
+        )
+        return
+
     status = await registry.get_status(signal.strategy_id)
 
     price_y = None
@@ -267,6 +280,19 @@ async def _handle_signal(
         )
         return
 
+    pair = _entry_pair([leg.model_dump(mode="json") for leg in signal.legs])
+    if position_state_redis is not None and pair is not None:
+        # Tell the strategy the position really exists (see
+        # common/position_state.py). Keyed by the INTENDED pair even on a
+        # partial entry: a naked leg should keep the strategy from opening
+        # the same pair again until a human has dealt with it. Written
+        # before Postgres, so that fills_poller can only ever clear it
+        # after it has been set.
+        pair_name, direction, hedge_ratio = pair
+        await position_state.record_open(
+            position_state_redis, signal.strategy_id, pair_name, direction, result.position.opened_at.date(), hedge_ratio
+        )
+
     if result.partial:
         # A real, naked, unhedged position now exists on the broker
         # account — see execution.py's _execute_equity docstring for why
@@ -284,8 +310,12 @@ async def _handle_signal(
     # submitted (that would double-count when the real leg is eventually
     # opened or corrected).
     tickers = [leg.instrument.symbol for leg in result.position.legs]
-    notional = decision.sizing.notional_y if hasattr(decision.sizing, "notional_y") else decision.sizing.position_size_usd
-    risk_gate.record_position_opened(tickers, notional)
+    if isinstance(decision.sizing, EquitySizingDecision):
+        leg_notionals = zip(signal.legs, [decision.sizing.notional_y, decision.sizing.notional_x])
+        notional = sum(n for leg, n in leg_notionals if leg.instrument.symbol in tickers)
+    else:
+        notional = decision.sizing.position_size_usd
+    risk_gate.record_position_opened(tickers, notional, position_id=str(result.position.position_id))
 
     async with session_factory() as session:
         session.add(_position_to_row(result.position))
@@ -304,21 +334,43 @@ async def _handle_signal(
             session.add(OrderRow(order_id=ref.order_id, position_id=result.position.position_id, symbol=ref.symbol, intent="open"))
         await session.commit()
 
-    if position_state_redis is not None and len(signal.legs) == 2 and signal.legs[0].instrument.asset_class == "equity":
-        # Tell the strategy the position really exists (see
-        # common/position_state.py). Keyed by the INTENDED pair even on a
-        # partial entry: a naked leg should keep the strategy from opening
-        # the same pair again until a human has dealt with it.
-        await position_state.record_open(
-            position_state_redis,
-            signal.strategy_id,
-            "/".join(leg.instrument.symbol for leg in signal.legs),
-            1 if signal.legs[0].direction == Direction.LONG else -1,
-            result.position.opened_at.date(),
-        )
-
     await _sync_risk_limits(session_factory, risk_gate, correlated_limits)
     logger.info("position opened", extra={"strategy_id": signal.strategy_id, "position_id": str(result.position.position_id)})
+
+
+def _entry_pair(signal_legs: list[dict]) -> tuple[str, int, float | None] | None:
+    """(pair_name, direction, hedge_ratio) for a two-leg equity entry, in
+    the shape common/position_state.py records, or None for anything else."""
+    if len(signal_legs) != 2 or signal_legs[0]["instrument"]["asset_class"] != "equity":
+        return None
+    leg_y, leg_x = signal_legs
+    pair_name = f'{leg_y["instrument"]["symbol"]}/{leg_x["instrument"]["symbol"]}'
+    return pair_name, 1 if leg_y["direction"] == Direction.LONG.value else -1, leg_x.get("weight")
+
+
+async def _restore_open_positions(session_factory, risk_gate: RiskGate, position_state_redis) -> int:
+    """Rebuild what lives outside Postgres from the open positions in it.
+
+    RiskGate's exposure and per-ticker counts are in memory, so without
+    this a restart would hand the strategies a fresh exposure cap while
+    the old positions are still open. The Redis position state is
+    rewritten too, in case Redis lost its data. A position whose entry has
+    not filled yet has no price and counts as zero notional."""
+    async with session_factory() as session:
+        rows = (await session.execute(select(PositionRow).where(PositionRow.status == "open"))).scalars().all()
+        for row in rows:
+            tickers = [leg["instrument"]["symbol"] for leg in row.legs]
+            notional = sum(abs(Decimal(leg["quantity"])) * Decimal(leg["entry_price"]) for leg in row.legs)
+            risk_gate.record_position_opened(tickers, float(notional), position_id=str(row.position_id))
+
+            entry_signal = await session.get(SignalRow, UUID(row.linked_signal_ids[0])) if row.linked_signal_ids else None
+            pair = _entry_pair(entry_signal.legs) if entry_signal is not None else None
+            if pair is not None:
+                pair_name, direction, hedge_ratio = pair
+                await position_state.record_open(
+                    position_state_redis, row.strategy_id, pair_name, direction, row.opened_at.date(), hedge_ratio
+                )
+    return len(rows)
 
 
 async def run(settings: RiskExecutionSettings) -> None:
@@ -339,6 +391,8 @@ async def run(settings: RiskExecutionSettings) -> None:
         portfolio_max_exposure_pct=settings.portfolio_max_exposure_pct,
         bootstrap_notional_pct=settings.bootstrap_notional_pct,
     )
+    n_restored = await _restore_open_positions(session_factory, risk_gate, redis_client)
+    logger.info("restored %d open positions from Postgres", n_restored)
     await _sync_risk_limits(session_factory, risk_gate, correlated_limits)
 
     price_cache: dict[str, float] = {}
@@ -361,6 +415,11 @@ async def run(settings: RiskExecutionSettings) -> None:
         await _sync_risk_limits(session_factory, risk_gate, correlated_limits)
         logger.info("realized trade", extra={"strategy_id": strategy_id, "pair_name": pair_name, "pnl": pnl, "notional": notional})
 
+    async def _on_entry_voided(strategy_id: str, pair_name: str) -> None:
+        await position_state.record_closed(redis_client, strategy_id, pair_name)
+        await _sync_risk_limits(session_factory, risk_gate, correlated_limits)
+        logger.warning("entry never filled, position voided", extra={"strategy_id": strategy_id, "pair_name": pair_name})
+
     alpaca_base_url = resolve_alpaca_base_url(settings)
     stop_event = asyncio.Event()
 
@@ -381,7 +440,7 @@ async def run(settings: RiskExecutionSettings) -> None:
         await asyncio.gather(
             bus.consume(SIGNALS_STREAM, SIGNALS_GROUP, "risk-execution-1", _signal_handler, stop_event=stop_event),
             bus.consume(MARKET_EVENT_STREAM, PRICE_FEED_GROUP, "risk-execution-prices-1", _price_handler, stop_event=stop_event),
-            poll_loop(alpaca_client, session_factory, risk_gate, settings.fills_poll_interval_s, stop_event, _on_realized_trade),
+            poll_loop(alpaca_client, session_factory, risk_gate, settings.fills_poll_interval_s, stop_event, _on_realized_trade, _on_entry_voided),
         )
 
 

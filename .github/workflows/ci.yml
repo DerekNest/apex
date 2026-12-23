@@ -28,7 +28,7 @@ jobs:
         image: postgres:16-alpine
         env:
           POSTGRES_USER: apex
-          POSTGRES_PASSWORD: apex_dev
+          POSTGRES_HOST_AUTH_METHOD: trust # throwaway database, no password to store
           POSTGRES_DB: apex
         ports:
           - 55432:5432

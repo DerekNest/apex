@@ -277,3 +277,41 @@ def test_non_equity_non_polymarket_event_returns_none():
         payload={},
     )
     assert strategy.on_market_event(event) is None
+
+
+def _entries_and_closes(strategy: CrossMarketStrategy):
+    strategy.on_market_event(_contract_event("0xabc", "Will the Fed cut interest rates in 2026?", 0.72, datetime.now(timezone.utc)))
+    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    rng = np.random.default_rng(3)
+    common_walk = 0.0
+    entries, closes = [], []
+    for i in range(80):
+        day = start + timedelta(days=i)
+        common_walk += rng.normal(0, 0.001)
+        quotes = (
+            _quote_event(PAIR_Y, day, 200 * np.exp(common_walk + rng.normal(0, 0.0005))),
+            _quote_event(PAIR_X, day, 55 * np.exp(0.9 * common_walk + rng.normal(0, 0.0005))),
+        )
+        for s in map(strategy.on_market_event, quotes):
+            if s is not None:
+                (closes if s.legs[0].direction == Direction.FLAT else entries).append(s)
+    return entries, closes
+
+
+def test_rejected_entry_does_not_leave_a_phantom_position():
+    # Without feedback the strategy believes its entry and later closes it.
+    assert _entries_and_closes(CrossMarketStrategy())[1]
+
+    # Risk & Execution says nothing is open: offer the entry again, never close.
+    entries, closes = _entries_and_closes(CrossMarketStrategy(position_reader=lambda pair_name: None))
+    assert len(entries) >= 2
+    assert closes == []
+
+
+def test_position_from_before_a_restart_is_adopted_and_time_stopped():
+    opened = {"direction": 1, "opened_on": "2024-01-01"}
+    entries, closes = _entries_and_closes(CrossMarketStrategy(position_reader=lambda pair_name: opened))
+    assert entries == []
+    # Not "polymarket_thesis_invalidated": the matched contract is unknown
+    # after a restart, which says nothing about the thesis.
+    assert closes and all(s.regime_context in ("time_stop", "thesis_confirmed_by_equity") for s in closes)

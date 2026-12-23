@@ -55,13 +55,17 @@ reasonably make differently — flagged as such, not presented as settled.
 from __future__ import annotations
 
 import csv
+import logging
 import math
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from common.contracts import MarketEvent, MarketEventType
 from common.daily_bars import DailyBarAggregator
+from common.position_state import OpenPositionState, make_sync_position_reader
 from common.signal_contracts import (
     Direction,
     Instrument,
@@ -75,6 +79,8 @@ from common.spread_model import compute_spread
 from common.tfidf import TfidfIndex
 
 from ..strategy import Strategy
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_PAIRS_CSV = Path(__file__).parent / "data" / "live_ranked_pairs.csv"
 
@@ -167,7 +173,19 @@ class CrossMarketStrategy(Strategy):
     strategy_id = "cross_market"
     strategy_version = "1.0.0"
 
-    def __init__(self, pairs_csv_path: Path = DEFAULT_PAIRS_CSV):
+    def __init__(
+        self,
+        pairs_csv_path: Path = DEFAULT_PAIRS_CSV,
+        redis_url: str | None = None,
+        position_reader: Callable[[str], OpenPositionState | None] | None = None,
+    ):
+        # Built here, in the worker process, for the same reason as in
+        # StatArbStrategy. `position_reader` is the injection point for tests.
+        self._position_reader = position_reader
+        if self._position_reader is None and redis_url:
+            self._position_reader = make_sync_position_reader(redis_url, self.strategy_id)
+        self._pending: deque[Signal] = deque()
+
         self._pairs = _load_pairs(pairs_csv_path)
         self._pairs_by_symbol: dict[str, list[_PairConfig]] = {}
         for p in self._pairs:
@@ -191,7 +209,10 @@ class CrossMarketStrategy(Strategy):
             self._ingest_contract(event)
             return None
         if event.event_type == MarketEventType.EQUITY_QUOTE:
-            return self._handle_equity_quote(event)
+            self._handle_equity_quote(event)
+            # Pairs that share a ticker can signal on the same quote; the
+            # rest go out on the next ones (same as StatArbStrategy).
+            return self._pending.popleft() if self._pending else None
         return None
 
     def _ingest_contract(self, event: MarketEvent) -> None:
@@ -207,20 +228,20 @@ class CrossMarketStrategy(Strategy):
             del self._contracts[oldest]
         self._index_stale = True
 
-    def _handle_equity_quote(self, event: MarketEvent) -> Signal | None:
+    def _handle_equity_quote(self, event: MarketEvent) -> None:
         symbol = event.symbol
         if symbol not in self._pairs_by_symbol:
-            return None
+            return
         bid = event.payload.get("bid")
         ask = event.payload.get("ask")
         if not bid or not ask:
-            return None
+            return
         mid = (bid + ask) / 2.0
         day = event.observed_at.date()
 
         completed_day = self._bars.roll(symbol, day, mid)
         if completed_day is None:
-            return None
+            return
 
         for pair in self._pairs_by_symbol[symbol]:
             if self._pair_last_evaluated_day.get(pair.pair_name) == completed_day:
@@ -230,8 +251,7 @@ class CrossMarketStrategy(Strategy):
             self._pair_last_evaluated_day[pair.pair_name] = completed_day
             signal = self._evaluate_pair(pair, completed_day)
             if signal is not None:
-                return signal
-        return None
+                self._pending.append(signal)
 
     def _both_legs_ready(self, pair: _PairConfig, completed_day: date) -> bool:
         return (
@@ -298,6 +318,7 @@ class CrossMarketStrategy(Strategy):
             return None
 
         state = self._pair_state[pair.pair_name]
+        self._reconcile_with_execution(pair, state)
         if state.open:
             return self._maybe_close(pair, state, z, completed_day)
 
@@ -368,6 +389,31 @@ class CrossMarketStrategy(Strategy):
             regime_context=disagreement_flag,
         )
 
+    def _reconcile_with_execution(self, pair: _PairConfig, state: _PairState) -> None:
+        """Make `state` agree with what Risk & Execution holds for this
+        pair, as StatArbStrategy does (common/position_state.py). An entry
+        is assumed to go through when it is emitted, and this corrects it
+        if the risk gate rejected it. A failed lookup changes nothing."""
+        if self._position_reader is None:
+            return
+        try:
+            actual = self._position_reader(pair.pair_name)
+        except Exception:
+            logger.warning("open-position lookup failed for %s, keeping in-memory state", pair.pair_name, exc_info=True)
+            return
+
+        if actual is None:
+            state.open = False
+            state.market_id = None
+            state.opened_day = None
+        elif not state.open:
+            # Held from before a restart. The contract that justified it is
+            # not recorded, so `_maybe_close` skips that trigger and the
+            # z-score and time stops still apply.
+            state.open = True
+            state.market_id = None
+            state.opened_day = date.fromisoformat(actual["opened_on"])
+
     def _maybe_close(self, pair: _PairConfig, state: _PairState, z: float, completed_day: date) -> Signal | None:
         """See module docstring's "Exit logic" section for why each of
         these three triggers exists — a deliberate policy choice, not a
@@ -376,7 +422,9 @@ class CrossMarketStrategy(Strategy):
         reason: str | None = None
         if abs(z) >= ZSCORE_PRESIGNAL_CEIL:
             reason = "thesis_confirmed_by_equity"
-        elif state.market_id not in self._contracts or self._contracts[state.market_id][1] < POLY_PROB_MIN:
+        elif state.market_id is not None and (
+            state.market_id not in self._contracts or self._contracts[state.market_id][1] < POLY_PROB_MIN
+        ):
             reason = "polymarket_thesis_invalidated"
         elif state.opened_day is not None and (completed_day - state.opened_day).days >= max(1, pair.half_life_days / 2):
             reason = "time_stop"

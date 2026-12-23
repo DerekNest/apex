@@ -33,3 +33,8 @@ async def session_factory():
         await session.execute(StrategyRegistrationRow.__table__.delete())
         await session.commit()
     await engine.dispose()
+
+# These modules need Postgres outside the fixture above (dashboard.main connects at import
+# time), so a fixture-level skip comes too late: collection itself would fail
+# and abort the whole run.
+collect_ignore = ["test_auth.py", "test_data_routes.py", "test_rbac.py"] if os.environ.get("SKIP_PG_TESTS") == "1" else []
