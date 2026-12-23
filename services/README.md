@@ -488,8 +488,8 @@ Non-obvious things worth knowing if you extend this:
     `StatArbStrategy`, and EQR/ESS was traded in validation while being
     blacklisted at the risk gate.
   Still open: the ported entry rule can re-enter the day after a stop-out
-  while |z| is still above the stop level. `RiskGate.equity` is never
-  updated with realized P&L, so the drawdown breaker cannot trip.
+  while |z| is still above the stop level. The drawdown breaker counts
+  closed positions only, so open losses don't trip it.
   `check_and_record_decay` is never called, so nothing demotes a LIVE
   strategy automatically. A worker respawned after a hang is re-seeded with
   the bars loaded when `signal_service` started, so restart the service

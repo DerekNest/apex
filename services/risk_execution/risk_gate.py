@@ -93,6 +93,7 @@ class RiskGate:
         self.risk_per_trade = risk_per_trade
         self.kelly_fraction = kelly_fraction
         self.dd_monitor = DrawdownMonitor(soft_limit=dd_soft_limit, hard_limit=dd_hard_limit)
+        self.dd_monitor.update(equity)  # the first peak is the starting capital
         self.portfolio_max_exposure_pct = portfolio_max_exposure_pct
         self.correlated_tracker = correlated_tracker or CorrelatedGroupTracker()
         self._current_exposure = 0.0
@@ -247,6 +248,12 @@ class RiskGate:
             notional = self._open_notional.pop(position_id, notional)
         self.correlated_tracker.record_close(tickers)
         self._current_exposure = max(0.0, self._current_exposure - notional)
+
+    def record_realized_pnl(self, pnl: float) -> None:
+        """Moves equity, and so sizing and the drawdown, by the result of a
+        closed position. Open positions don't count until they close."""
+        self.equity += pnl
+        self.dd_monitor.update(self.equity)
 
     @property
     def current_exposure(self) -> float:

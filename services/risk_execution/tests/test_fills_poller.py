@@ -157,6 +157,9 @@ async def test_poll_once_realizes_pnl_and_closes_position_once_all_legs_fill(ses
     # closed_notional = |100|*450 (GS) + |-90|*60 (C) = 45000 + 5400
     assert realized_trades == [("statarb", "GS/C", 680.0, 50400.0)]
 
+    await poll_once(alpaca, session_factory, risk_gate, on_realized_trade=on_realized_trade)
+    assert risk_gate.equity == 100_680.0  # counted once
+
 
 async def test_poll_once_does_not_close_position_until_every_leg_has_filled(session_factory):
     position_id = uuid4()

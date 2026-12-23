@@ -164,8 +164,8 @@ def test_blacklisted_pair_blocked_even_when_live():
 
 def test_drawdown_halt_blocks_new_positions():
     gate = RiskGate(equity=100_000.0, dd_soft_limit=0.06, dd_hard_limit=0.12)
-    gate.dd_monitor.update(100_000.0)
-    gate.equity = 85_000.0  # 15% drawdown, past hard limit
+    gate.record_realized_pnl(-15_000.0)  # past the hard limit, before any signal was evaluated
+    assert gate.equity == 85_000.0
     decision = gate.evaluate_signal(_equity_signal(), StrategyStatus.LIVE, equity_stats=_stats(), price_y=100.0, price_x=50.0)
     assert not decision.approved
     assert "drawdown" in decision.reason

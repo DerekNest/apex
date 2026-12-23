@@ -110,7 +110,7 @@ That runs everything that does not need a database. CI runs the whole suite agai
 
 - The walk-forward gate promotes a strategy to live after a single test year with a Sharpe ratio above 1.0. That is a low bar for the reasons given above.
 - Demotion is not automatic. Trade returns are recorded for the decay monitor, and the function that turns them into a demotion is written and tested, but no running service calls it.
-- The drawdown breaker compares equity with its peak, but the running service never adds profit or loss to its equity figure, so the breaker cannot trip today.
+- The drawdown breaker counts the results of closed positions. A loss on a position that is still open does not trip it.
 - News headlines are ingested and scored, and no strategy uses them yet.
 - `CrossMarketStrategy` does not send a hedge ratio, so its two legs are sized at equal dollars. It also needs 40 trading days of live quotes before its first signal.
 - If one leg of an entry fails at the broker after the other was accepted, the position is recorded, logged as an error and left for a person to fix.
